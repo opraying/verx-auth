@@ -1,0 +1,830 @@
+/// Plain-SQL SQLite persistence layers for verx-auth.
+/// Built on Blood's official bsqlite package with WAL mode, foreign_keys = ON,
+/// 5000ms busy_timeout, and parameterized queries throughout.
+namespace auth.sqlite
+
+/// Shareable SQLite database service (aligned with verx/data/database_sqlite Mutex + defer lifecycle).
+pub shareable service SqliteDb {
+    fn exec(sql: str) -> bool
+    fn exec_params(sql: str, params: [bsqlite.OwnedVal]) -> i64
+    fn query_params(sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet>
+}
+
+/// Complete plain-SQL DDL for all verx-auth tables (projection DDL + rate limits + one-time nonces).
+pub fn full_schema_ddl() -> Vec<str> {
+    let out = auth.projection.schema_ddl()
+    out.push("CREATE TABLE IF NOT EXISTS auth_rate_limits (bucket TEXT PRIMARY KEY, times INTEGER NOT NULL, free_at INTEGER NOT NULL, asked_at INTEGER NOT NULL)")
+    out.push("CREATE TABLE IF NOT EXISTS auth_nonces (kind TEXT NOT NULL, token_hash TEXT NOT NULL, binding TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (kind, token_hash))")
+    out.push("CREATE INDEX IF NOT EXISTS idx_auth_nonces_exp ON auth_nonces(expires_at)")
+    out
+}
+
+/// Apply all auth schema DDL statements idempotently on the active SqliteDb.
+pub fn apply_schema() needs { SqliteDb } fails { auth.core.AuthError } {
+    for ddl in full_schema_ddl() {
+        if !SqliteDb.exec(ddl.clone()) {
+            fail .Unavailable { code: "sqlite_ddl_failed" }
+        }
+    }
+}
+
+priv fn open_mu(path: str) -> std.sync.Mutex<Option<bsqlite.Database>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = if path == ":memory:" {
+        bsqlite.Database.open_memory_rw()?
+    } else {
+        bsqlite.Database.open_rw(path)?
+    }
+    db.set_busy_timeout(std.time.millis(5_000))
+    let _ = try db.exec("PRAGMA journal_mode = WAL")
+    let _ = try db.exec("PRAGMA foreign_keys = ON")
+    for ddl in full_schema_ddl() {
+        let _ = db.exec(ddl.clone()) catch { e => { db.close(); fail e } }
+    }
+    std.sync.Mutex.new(Option.Some(move db))
+}
+
+priv fn close_mu(move mu: std.sync.Mutex<Option<bsqlite.Database>>) needs { std.sys.Fs } {
+    match move std.sync.Mutex.into_inner(move mu) {
+        .Some(d) => d.close()
+        .None => {}
+    }
+}
+
+priv fn put_back(mut slot: Option<bsqlite.Database>, move d: bsqlite.Database) needs { std.sys.Fs } {
+    match move std.mem.replace(mut slot, .Some(move d)) {
+        .None => {}
+        .Some(old) => old.close()
+    }
+}
+
+/// Open a persistent SQLite file (or ":memory:") with WAL mode, foreign_keys = ON,
+/// 5000ms busy_timeout, and automatic idempotent schema initialization.
+pub layer SqliteDb.Open(path: str): SqliteDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mu: std.sync.Mutex<Option<bsqlite.Database>> = open_mu(path)?
+    defer close_mu(move mu)
+
+    fn exec(sql: str) -> bool {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let ok = (try d.exec(sql)).is_ok()
+                    put_back(mut slot, move d)
+                    ok
+                }
+                .None => false
+            }
+        }
+    }
+
+    fn exec_params(sql: str, params: [bsqlite.OwnedVal]) -> i64 {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let out = d.exec_params(sql, params) catch { _ => -1 }
+                    put_back(mut slot, move d)
+                    out
+                }
+                .None => -1
+            }
+        }
+    }
+
+    fn query_params(sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet> {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let out = (try d.query_params(sql, params)).ok()
+                    put_back(mut slot, move d)
+                    out
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+/// In-memory SQLite layer for tests and ephemeral dev servers.
+pub layer SqliteDb.Memory: SqliteDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mu: std.sync.Mutex<Option<bsqlite.Database>> = open_mu(":memory:")?
+    defer close_mu(move mu)
+
+    fn exec(sql: str) -> bool {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let ok = (try d.exec(sql)).is_ok()
+                    put_back(mut slot, move d)
+                    ok
+                }
+                .None => false
+            }
+        }
+    }
+
+    fn exec_params(sql: str, params: [bsqlite.OwnedVal]) -> i64 {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let out = d.exec_params(sql, params) catch { _ => -1 }
+                    put_back(mut slot, move d)
+                    out
+                }
+                .None => -1
+            }
+        }
+    }
+
+    fn query_params(sql: str, params: [bsqlite.OwnedVal]) -> Option<bsqlite.RowSet> {
+        std.sync.Mutex.with(mu) { mut slot =>
+            match move std.mem.replace(mut slot, .None) {
+                .Some(db) => {
+                    let d = move db
+                    let out = (try d.query_params(sql, params)).ok()
+                    put_back(mut slot, move d)
+                    out
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+// --- Row decoding helpers ---
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0
+        .None => 0
+    }
+}
+
+priv fn cell_opt_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rs.cell(row, col) {
+        .Some(v) => if v.is_null() { .None } else { v.as_i64() }
+        .None => .None
+    }
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+// --- 1. SessionStore.Sqlite ---
+
+pub layer SessionStoreSqlite: auth.session.SessionStore needs { SqliteDb } {
+    fn put(record: auth.session.SessionRecord, replace_hash: str, prune_idle_before: i64) fails { auth.core.AuthError } {
+        if !replace_hash.is_empty() {
+            let n = SqliteDb.exec_params("DELETE FROM auth_sessions WHERE token_hash = ?1", [val_text(replace_hash)])
+            if n < 0 { fail .Unavailable { code: "sqlite_session_replace" } }
+        }
+        let p = SqliteDb.exec_params("DELETE FROM auth_sessions WHERE last_seen <= ?1", [.Int(prune_idle_before)])
+        if p < 0 { fail .Unavailable { code: "sqlite_session_prune" } }
+        let ins = SqliteDb.exec_params(
+            "INSERT OR REPLACE INTO auth_sessions (token_hash, user_id, device, created_at, last_seen, fresh_since) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            [
+                val_text(record.token_hash.clone()),
+                val_text(record.user_id.clone()),
+                val_text(record.device.clone()),
+                .Int(record.created_at),
+                .Int(record.last_seen),
+                .Int(record.fresh_since),
+            ]
+        )
+        if ins < 0 { fail .Unavailable { code: "sqlite_session_put" } }
+    }
+
+    fn get(token_hash: str) -> Option<auth.session.SessionRecord> fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT token_hash, user_id, device, created_at, last_seen, fresh_since FROM auth_sessions WHERE token_hash = ?1",
+            [val_text(token_hash)]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_session_get" }
+        }
+        if rs.is_empty() { return .None }
+        .Some(auth.session.SessionRecord {
+            token_hash: cell_str(rs, 0u64, 0u64),
+            user_id: cell_str(rs, 0u64, 1u64),
+            device: cell_str(rs, 0u64, 2u64),
+            created_at: cell_i64(rs, 0u64, 3u64),
+            last_seen: cell_i64(rs, 0u64, 4u64),
+            fresh_since: cell_i64(rs, 0u64, 5u64),
+        })
+    }
+
+    fn touch(token_hash: str, now_s: i64) fails { auth.core.AuthError } {
+        let n = SqliteDb.exec_params(
+            "UPDATE auth_sessions SET last_seen = ?1 WHERE token_hash = ?2 AND last_seen < ?1",
+            [.Int(now_s), val_text(token_hash)]
+        )
+        if n < 0 { fail .Unavailable { code: "sqlite_session_touch" } }
+    }
+
+    fn elevate(token_hash: str, now_s: i64) fails { auth.core.AuthError } {
+        let n = SqliteDb.exec_params(
+            "UPDATE auth_sessions SET fresh_since = ?1, last_seen = CASE WHEN last_seen < ?1 THEN ?1 ELSE last_seen END WHERE token_hash = ?2",
+            [.Int(now_s), val_text(token_hash)]
+        )
+        if n < 0 { fail .Unavailable { code: "sqlite_session_elevate" } }
+    }
+
+    fn delete(token_hash: str) fails { auth.core.AuthError } {
+        let n = SqliteDb.exec_params("DELETE FROM auth_sessions WHERE token_hash = ?1", [val_text(token_hash)])
+        if n < 0 { fail .Unavailable { code: "sqlite_session_delete" } }
+    }
+
+    fn delete_all_for_user(user_id: str) fails { auth.core.AuthError } {
+        let n = SqliteDb.exec_params("DELETE FROM auth_sessions WHERE user_id = ?1", [val_text(user_id)])
+        if n < 0 { fail .Unavailable { code: "sqlite_session_delete_all" } }
+    }
+
+    fn count_for_user(user_id: str) -> u64 fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params("SELECT COUNT(*) FROM auth_sessions WHERE user_id = ?1", [val_text(user_id)]) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_session_count" }
+        }
+        if rs.is_empty() { return 0u64 }
+        let c = cell_i64(rs, 0u64, 0u64)
+        if c <= 0 { 0u64 } else { c.to_u64() }
+    }
+
+    fn list_for_user(user_id: str) -> Vec<auth.session.SessionRecord> fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT token_hash, user_id, device, created_at, last_seen, fresh_since FROM auth_sessions WHERE user_id = ?1 ORDER BY created_at ASC",
+            [val_text(user_id)]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_session_list" }
+        }
+        let out: Vec<auth.session.SessionRecord> = Vec.new<auth.session.SessionRecord>()
+        let i: u64 = 0u64
+        while i < rs.len() {
+            out.push(auth.session.SessionRecord {
+                token_hash: cell_str(rs, i, 0u64),
+                user_id: cell_str(rs, i, 1u64),
+                device: cell_str(rs, i, 2u64),
+                created_at: cell_i64(rs, i, 3u64),
+                last_seen: cell_i64(rs, i, 4u64),
+                fresh_since: cell_i64(rs, i, 5u64),
+            })
+            i = i + 1u64
+        }
+        out
+    }
+}
+
+// --- 2. AccountStore.Sqlite ---
+
+pub layer AccountStoreSqlite: auth.otp.AccountStore needs { SqliteDb } {
+    fn find_by_email(email: str) -> Option<auth.otp.Account> fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT id, email, created_at FROM auth_accounts WHERE email = ?1",
+            [val_text(email)]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_account_find" }
+        }
+        if rs.is_empty() { return .None }
+        .Some(auth.otp.Account {
+            user_id: cell_str(rs, 0u64, 0u64),
+            email: cell_str(rs, 0u64, 1u64),
+            created_at: cell_i64(rs, 0u64, 2u64),
+        })
+    }
+
+    fn create_email_account(user_id: str, email: str, now_s: i64) -> auth.otp.Account fails { auth.core.AuthError } {
+        let existing = match SqliteDb.query_params(
+            "SELECT id, email, created_at FROM auth_accounts WHERE email = ?1",
+            [val_text(email.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_account_check" }
+        }
+        if !existing.is_empty() {
+            return auth.otp.Account {
+                user_id: cell_str(existing, 0u64, 0u64),
+                email: cell_str(existing, 0u64, 1u64),
+                created_at: cell_i64(existing, 0u64, 2u64),
+            }
+        }
+        let ins = SqliteDb.exec_params(
+            "INSERT INTO auth_accounts (id, email, created_at) VALUES (?1, ?2, ?3)",
+            [val_text(user_id.clone()), val_text(email.clone()), .Int(now_s)]
+        )
+        if ins < 0 { fail .Unavailable { code: "sqlite_account_create" } }
+        auth.otp.Account { user_id: user_id.clone(), email: email.clone(), created_at: now_s }
+    }
+
+    fn get_by_id(user_id: str) -> Option<auth.otp.Account> fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT id, email, created_at FROM auth_accounts WHERE id = ?1",
+            [val_text(user_id)]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_account_get" }
+        }
+        if rs.is_empty() { return .None }
+        .Some(auth.otp.Account {
+            user_id: cell_str(rs, 0u64, 0u64),
+            email: cell_str(rs, 0u64, 1u64),
+            created_at: cell_i64(rs, 0u64, 2u64),
+        })
+    }
+
+    fn link_external_explicit(user_id: str, provider: str, subject: str) fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT user_id FROM auth_identities WHERE provider = ?1 AND subject = ?2",
+            [val_text(provider.clone()), val_text(subject.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_ident_check" }
+        }
+        if !rs.is_empty() {
+            let existing_uid = cell_str(rs, 0u64, 0u64)
+            if existing_uid == user_id { return }
+            fail .AccountLinkConflict
+        }
+        let ins = SqliteDb.exec_params(
+            "INSERT INTO auth_identities (provider, subject, user_id, email, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [val_text(provider), val_text(subject), val_text(user_id), val_text(""), .Int(0)]
+        )
+        if ins < 0 { fail .Unavailable { code: "sqlite_ident_link" } }
+    }
+
+    fn resolve_external_no_auto_link(provider: str, subject: str, email: str) -> Option<str> fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT user_id FROM auth_identities WHERE provider = ?1 AND subject = ?2",
+            [val_text(provider), val_text(subject)]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_ident_resolve" }
+        }
+        if !rs.is_empty() {
+            return .Some(cell_str(rs, 0u64, 0u64))
+        }
+        if !email.is_empty() {
+            let acc = match SqliteDb.query_params(
+                "SELECT id FROM auth_accounts WHERE email = ?1",
+                [val_text(email)]
+            ) {
+                .Some(r) => r
+                .None => fail .Unavailable { code: "sqlite_ident_email_check" }
+            }
+            if !acc.is_empty() {
+                fail .AccountLinkConflict
+            }
+        }
+        .None
+    }
+}
+
+// --- 3. OtpStore.Sqlite ---
+
+priv fn compute_backoff(times_after: i64, burst: i64, rules: auth.otp.OtpRules) -> i64 {
+    if times_after < burst {
+        return 0
+    }
+    let shift = std.num.min(times_after - burst, 20)
+    let wait = rules.first_wait << shift
+    std.num.min(rules.max_wait, wait)
+}
+
+pub layer OtpStoreSqlite: auth.otp.OtpStore needs { SqliteDb } {
+    fn check_and_record_rate(bucket: str, burst: i64, now_s: i64, rules: auth.otp.OtpRules) -> i64 fails { auth.core.AuthError } {
+        let calm_cutoff = now_s - rules.calm
+        let _ = SqliteDb.exec_params("DELETE FROM auth_rate_limits WHERE asked_at <= ?1", [.Int(calm_cutoff)])
+        let rs = match SqliteDb.query_params(
+            "SELECT times, free_at, asked_at FROM auth_rate_limits WHERE bucket = ?1",
+            [val_text(bucket.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_rate_get" }
+        }
+        if !rs.is_empty() {
+            let times = cell_i64(rs, 0u64, 0u64)
+            let free_at = cell_i64(rs, 0u64, 1u64)
+            let asked_at = cell_i64(rs, 0u64, 2u64)
+            if free_at > now_s {
+                return std.num.max(free_at - now_s, 1)
+            }
+            let new_times = if asked_at <= calm_cutoff { 1 } else { times + 1 }
+            let wait = compute_backoff(new_times, burst, rules)
+            let upd = SqliteDb.exec_params(
+                "INSERT OR REPLACE INTO auth_rate_limits (bucket, times, free_at, asked_at) VALUES (?1, ?2, ?3, ?4)",
+                [val_text(bucket), .Int(new_times), .Int(now_s + wait), .Int(now_s)]
+            )
+            if upd < 0 { fail .Unavailable { code: "sqlite_rate_upd" } }
+            return 0
+        }
+        let wait = compute_backoff(1, burst, rules)
+        let ins = SqliteDb.exec_params(
+            "INSERT OR REPLACE INTO auth_rate_limits (bucket, times, free_at, asked_at) VALUES (?1, ?2, ?3, ?4)",
+            [val_text(bucket), .Int(1), .Int(now_s + wait), .Int(now_s)]
+        )
+        if ins < 0 { fail .Unavailable { code: "sqlite_rate_ins" } }
+        0
+    }
+
+    fn put_challenge(challenge: auth.otp.OtpChallenge, replace_ticket_hash: str, now_s: i64, calm_s: i64) fails { auth.core.AuthError } {
+        let _ = calm_s
+        if !replace_ticket_hash.is_empty() {
+            let _ = SqliteDb.exec_params("DELETE FROM auth_otp_tickets WHERE ticket_hash = ?1", [val_text(replace_ticket_hash)])
+        }
+        let _ = SqliteDb.exec_params("DELETE FROM auth_otp_tickets WHERE expires_at <= ?1", [.Int(now_s)])
+        let ins = SqliteDb.exec_params(
+            "INSERT OR REPLACE INTO auth_otp_tickets (ticket_hash, email_mark, code_hash, tries_left, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [
+                val_text(challenge.ticket_hash.clone()),
+                val_text(challenge.email.clone()),
+                val_text(challenge.code_digest.clone()),
+                .Int(challenge.tries_left),
+                .Int(challenge.expires_at),
+            ]
+        )
+        if ins < 0 { fail .Unavailable { code: "sqlite_otp_put" } }
+    }
+
+    fn consume_challenge(ticket_hash: str, code_digest: str, now_s: i64) -> Option<str> fails { auth.core.AuthError } {
+        let _ = SqliteDb.exec_params("DELETE FROM auth_otp_tickets WHERE expires_at <= ?1", [.Int(now_s)])
+        let rs = match SqliteDb.query_params(
+            "SELECT email_mark, code_hash, tries_left, expires_at FROM auth_otp_tickets WHERE ticket_hash = ?1",
+            [val_text(ticket_hash.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_otp_get" }
+        }
+        if rs.is_empty() { return .None }
+        let email = cell_str(rs, 0u64, 0u64)
+        let stored_digest = cell_str(rs, 0u64, 1u64)
+        let tries_left = cell_i64(rs, 0u64, 2u64)
+        let expires_at = cell_i64(rs, 0u64, 3u64)
+        if expires_at <= now_s || tries_left <= 0 {
+            let _ = SqliteDb.exec_params("DELETE FROM auth_otp_tickets WHERE ticket_hash = ?1", [val_text(ticket_hash)])
+            return .None
+        }
+        if auth.core.ct_eq(stored_digest, code_digest) {
+            let _ = SqliteDb.exec_params("DELETE FROM auth_otp_tickets WHERE ticket_hash = ?1", [val_text(ticket_hash)])
+            return .Some(email)
+        }
+        let next_tries = tries_left - 1
+        if next_tries <= 0 {
+            let _ = SqliteDb.exec_params("DELETE FROM auth_otp_tickets WHERE ticket_hash = ?1", [val_text(ticket_hash)])
+        } else {
+            let _ = SqliteDb.exec_params(
+                "UPDATE auth_otp_tickets SET tries_left = ?1 WHERE ticket_hash = ?2",
+                [.Int(next_tries), val_text(ticket_hash)]
+            )
+        }
+        .None
+    }
+}
+
+// --- 4. TotpStore.Sqlite ---
+
+priv fn alg_to_str(a: auth.totp.TotpAlgorithm) -> str {
+    match a {
+        .Sha1 => "SHA1"
+        .Sha256 => "SHA256"
+        .Sha512 => "SHA512"
+    }
+}
+
+priv fn str_to_alg(s: str) -> auth.totp.TotpAlgorithm {
+    if s == "SHA256" { .Sha256 } else if s == "SHA512" { .Sha512 } else { .Sha1 }
+}
+
+priv fn encode_str_list(xs: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out = "${out}," }
+        out = "${out}\"${xs[i]}\""
+        i = i + 1u64
+    }
+    "${out}]"
+}
+
+priv fn decode_str_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let bs = std.bytes.of_str(raw)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 34u8 {
+            i = i + 1u64
+            let start = i
+            while i < bs.len() && bs[i] != 34u8 {
+                i = i + 1u64
+            }
+            if i <= bs.len() {
+                let slice: Vec<u8> = Vec.new<u8>()
+                let j = start
+                while j < i {
+                    slice.push(bs[j])
+                    j = j + 1u64
+                }
+                let s = std.text.from_utf8(slice) catch { _ => "" }
+                out.push(s)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub layer TotpStoreSqlite: auth.totp.TotpStore needs { SqliteDb } {
+    fn put(record: auth.totp.TotpRecord) fails { auth.core.AuthError } {
+        let step_val: bsqlite.OwnedVal = match record.last_accepted_step {
+            .None => .Null
+            .Some(v) => .Int(v)
+        }
+        let n = SqliteDb.exec_params(
+            "INSERT OR REPLACE INTO auth_totp (user_id, secret_sealed, algorithm, digits, step_s, last_accepted_step, recovery_salt, recovery_hashes_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            [
+                val_text(record.user_id.clone()),
+                val_text(record.secret_sealed.clone()),
+                val_text(alg_to_str(record.algorithm)),
+                .Int(record.digits.to_i64()),
+                .Int(record.step_s),
+                step_val,
+                val_text(record.recovery_salt.clone()),
+                val_text(encode_str_list(record.recovery_hashes.clone())),
+                .Int(record.created_at),
+            ]
+        )
+        if n < 0 { fail .Unavailable { code: "sqlite_totp_put" } }
+    }
+
+    fn get(user_id: str) -> Option<auth.totp.TotpRecord> fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT user_id, secret_sealed, algorithm, digits, step_s, last_accepted_step, recovery_salt, recovery_hashes_json, created_at FROM auth_totp WHERE user_id = ?1",
+            [val_text(user_id)]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_totp_get" }
+        }
+        if rs.is_empty() { return .None }
+        let d = cell_i64(rs, 0u64, 3u64)
+        .Some(auth.totp.TotpRecord {
+            user_id: cell_str(rs, 0u64, 0u64),
+            secret_sealed: cell_str(rs, 0u64, 1u64),
+            algorithm: str_to_alg(cell_str(rs, 0u64, 2u64)),
+            digits: if d == 8 { 8u8 } else { 6u8 },
+            step_s: cell_i64(rs, 0u64, 4u64),
+            last_accepted_step: cell_opt_i64(rs, 0u64, 5u64),
+            recovery_salt: cell_str(rs, 0u64, 6u64),
+            recovery_hashes: decode_str_list(cell_str(rs, 0u64, 7u64)),
+            created_at: cell_i64(rs, 0u64, 8u64),
+        })
+    }
+
+    fn accept_step(user_id: str, new_step: i64) -> bool fails { auth.core.AuthError } {
+        let changed = SqliteDb.exec_params(
+            "UPDATE auth_totp SET last_accepted_step = ?1 WHERE user_id = ?2 AND (last_accepted_step IS NULL OR last_accepted_step < ?1)",
+            [.Int(new_step), val_text(user_id)]
+        )
+        if changed < 0 { fail .Unavailable { code: "sqlite_totp_step" } }
+        changed > 0
+    }
+
+    fn consume_recovery_hash(user_id: str, code_hash: str) -> bool fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT recovery_hashes_json FROM auth_totp WHERE user_id = ?1",
+            [val_text(user_id.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_totp_rec_get" }
+        }
+        if rs.is_empty() { return false }
+        let hashes = decode_str_list(cell_str(rs, 0u64, 0u64))
+        let kept: Vec<str> = Vec.new<str>()
+        let matched = false
+        for h in hashes {
+            if !matched && auth.core.ct_eq(h.clone(), code_hash.clone()) {
+                matched = true
+            } else {
+                kept.push(h.clone())
+            }
+        }
+        if !matched { return false }
+        let upd = SqliteDb.exec_params(
+            "UPDATE auth_totp SET recovery_hashes_json = ?1 WHERE user_id = ?2",
+            [val_text(encode_str_list(kept)), val_text(user_id)]
+        )
+        if upd < 0 { fail .Unavailable { code: "sqlite_totp_rec_upd" } }
+        true
+    }
+
+    fn delete(user_id: str) fails { auth.core.AuthError } {
+        let n = SqliteDb.exec_params("DELETE FROM auth_totp WHERE user_id = ?1", [val_text(user_id)])
+        if n < 0 { fail .Unavailable { code: "sqlite_totp_del" } }
+    }
+}
+
+// --- 5. PasskeyStore.Sqlite ---
+
+priv fn arr32_to_vec(a: [u8; 32]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < 32u64 { v.push(a[i]); i = i + 1u64 }
+    v
+}
+
+priv fn encode_cose_key(key: auth.passkey.CosePublicKey) -> (i64, str) {
+    match key {
+        .Ed25519 { x } => (-8, auth.core.b64url_encode(arr32_to_vec(x).view_of()))
+        .Es256 { x, y } => (-7, "${auth.core.b64url_encode(arr32_to_vec(x).view_of())}:${auth.core.b64url_encode(arr32_to_vec(y).view_of())}")
+        .Rs256 { n, e } => (-257, "${auth.core.b64url_encode(n.view_of())}:${auth.core.b64url_encode(e.view_of())}")
+    }
+}
+
+priv fn split_pair(raw: str) -> (str, str) {
+    let bs = std.bytes.of_str(raw)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 58u8 {
+            let a_v: Vec<u8> = Vec.new<u8>()
+            let b_v: Vec<u8> = Vec.new<u8>()
+            let j: u64 = 0u64
+            while j < i { a_v.push(bs[j]); j = j + 1u64 }
+            j = i + 1u64
+            while j < bs.len() { b_v.push(bs[j]); j = j + 1u64 }
+            let a = std.text.from_utf8(a_v) catch { _ => "" }
+            let b = std.text.from_utf8(b_v) catch { _ => "" }
+            return (a, b)
+        }
+        i = i + 1u64
+    }
+    (raw.clone(), "")
+}
+
+priv fn to_arr32(v: Vec<u8>) -> Option<[u8; 32]> {
+    if v.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = v[i]
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn decode_cose_key(alg: i64, encoded: str) -> Option<auth.passkey.CosePublicKey> {
+    if alg == -8 {
+        let raw = auth.core.b64url_decode(encoded) catch { _ => return .None }
+        let x = match to_arr32(raw) { .Some(a) => a, .None => return .None }
+        return .Some(.Ed25519 { x })
+    }
+    if alg == -7 {
+        let (ax, ay) = split_pair(encoded)
+        let rx = auth.core.b64url_decode(ax) catch { _ => return .None }
+        let ry = auth.core.b64url_decode(ay) catch { _ => return .None }
+        let x = match to_arr32(rx) { .Some(a) => a, .None => return .None }
+        let y = match to_arr32(ry) { .Some(a) => a, .None => return .None }
+        return .Some(.Es256 { x, y })
+    }
+    if alg == -257 {
+        let (an, ae) = split_pair(encoded)
+        let n = auth.core.b64url_decode(an) catch { _ => return .None }
+        let e = auth.core.b64url_decode(ae) catch { _ => return .None }
+        return .Some(.Rs256 { n, e })
+    }
+    .None
+}
+
+pub layer PasskeyStoreSqlite: auth.passkey.PasskeyStore needs { SqliteDb } {
+    fn insert(record: auth.passkey.PasskeyRecord) fails { auth.core.AuthError } {
+        let existing = match SqliteDb.query_params(
+            "SELECT credential_id FROM auth_passkeys WHERE credential_id = ?1",
+            [val_text(record.credential_id.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_pk_check" }
+        }
+        if !existing.is_empty() {
+            fail .AccountLinkConflict
+        }
+        let (alg, pk_b64) = encode_cose_key(record.public_key.clone())
+        let ins = SqliteDb.exec_params(
+            "INSERT INTO auth_passkeys (credential_id, user_id, rp_id, alg, public_key_b64, sign_count, backup_eligible, backup_state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            [
+                val_text(record.credential_id.clone()),
+                val_text(record.user_id.clone()),
+                val_text(record.rp_id.clone()),
+                .Int(alg),
+                val_text(pk_b64),
+                .Int(record.sign_count.to_i64()),
+                .Int(if record.backup_eligible { 1 } else { 0 }),
+                .Int(if record.backup_state { 1 } else { 0 }),
+                .Int(record.created_at),
+            ]
+        )
+        if ins < 0 { fail .Unavailable { code: "sqlite_pk_ins" } }
+    }
+
+    fn get(credential_id: str) -> Option<auth.passkey.PasskeyRecord> fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT credential_id, user_id, rp_id, alg, public_key_b64, sign_count, backup_eligible, backup_state, created_at FROM auth_passkeys WHERE credential_id = ?1",
+            [val_text(credential_id)]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_pk_get" }
+        }
+        if rs.is_empty() { return .None }
+        let key = match decode_cose_key(cell_i64(rs, 0u64, 3u64), cell_str(rs, 0u64, 4u64)) {
+            .Some(k) => k
+            .None => fail .Unavailable { code: "sqlite_pk_decode" }
+        }
+        let sc = cell_i64(rs, 0u64, 5u64)
+        .Some(auth.passkey.PasskeyRecord {
+            credential_id: cell_str(rs, 0u64, 0u64),
+            user_id: cell_str(rs, 0u64, 1u64),
+            rp_id: cell_str(rs, 0u64, 2u64),
+            public_key: key,
+            sign_count: if sc < 0 { 0u32 } else { sc.to_u32() },
+            backup_eligible: cell_i64(rs, 0u64, 6u64) != 0,
+            backup_state: cell_i64(rs, 0u64, 7u64) != 0,
+            created_at: cell_i64(rs, 0u64, 8u64),
+        })
+    }
+
+    fn update_sign_count_cas(credential_id: str, expected_old: u32, new_count: u32) -> bool fails { auth.core.AuthError } {
+        let changed = SqliteDb.exec_params(
+            "UPDATE auth_passkeys SET sign_count = ?1 WHERE credential_id = ?2 AND sign_count = ?3",
+            [.Int(new_count.to_i64()), val_text(credential_id), .Int(expected_old.to_i64())]
+        )
+        if changed < 0 { fail .Unavailable { code: "sqlite_pk_cas" } }
+        changed > 0
+    }
+
+    fn delete(credential_id: str) fails { auth.core.AuthError } {
+        let n = SqliteDb.exec_params("DELETE FROM auth_passkeys WHERE credential_id = ?1", [val_text(credential_id)])
+        if n < 0 { fail .Unavailable { code: "sqlite_pk_del" } }
+    }
+
+    fn count_for_user(user_id: str) -> u64 fails { auth.core.AuthError } {
+        let rs = match SqliteDb.query_params("SELECT COUNT(*) FROM auth_passkeys WHERE user_id = ?1", [val_text(user_id)]) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_pk_count" }
+        }
+        if rs.is_empty() { return 0u64 }
+        let c = cell_i64(rs, 0u64, 0u64)
+        if c <= 0 { 0u64 } else { c.to_u64() }
+    }
+}
+
+// --- 6. NonceStore.Sqlite (OIDC state/nonce & Passkey challenges) ---
+
+pub layer NonceStoreSqlite: auth.core.NonceStore needs { SqliteDb, auth.core.Entropy, auth.core.WallClock } {
+    fn issue(kind: str, binding: str, ttl_s: i64) -> std.Redacted<str> fails { auth.core.AuthError } {
+        if kind.is_empty() || ttl_s <= 0 {
+            fail .InvalidInput { code: "nonce_params" }
+        }
+        let token = auth.core.generate_token_32()?
+        let hash = auth.core.sha256_hex("${kind}|${token.expose()}")
+        let now = auth.core.WallClock.now_s()
+        let _ = SqliteDb.exec_params("DELETE FROM auth_nonces WHERE expires_at <= ?1", [.Int(now)])
+        let ins = SqliteDb.exec_params(
+            "INSERT OR REPLACE INTO auth_nonces (kind, token_hash, binding, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            [val_text(kind), val_text(hash), val_text(binding), .Int(now + ttl_s)]
+        )
+        if ins < 0 { fail .Unavailable { code: "sqlite_nonce_issue" } }
+        token
+    }
+
+    fn consume(kind: str, token: str) -> Option<str> fails { auth.core.AuthError } {
+        if token.len() != 43u64 {
+            return .None
+        }
+        let target_hash = auth.core.sha256_hex("${kind}|${token}")
+        let now = auth.core.WallClock.now_s()
+        let _ = SqliteDb.exec_params("DELETE FROM auth_nonces WHERE expires_at <= ?1", [.Int(now)])
+        let rs = match SqliteDb.query_params(
+            "SELECT binding, expires_at FROM auth_nonces WHERE kind = ?1 AND token_hash = ?2",
+            [val_text(kind.clone()), val_text(target_hash.clone())]
+        ) {
+            .Some(r) => r
+            .None => fail .Unavailable { code: "sqlite_nonce_get" }
+        }
+        if rs.is_empty() { return .None }
+        let binding = cell_str(rs, 0u64, 0u64)
+        let expires_at = cell_i64(rs, 0u64, 1u64)
+        let _ = SqliteDb.exec_params(
+            "DELETE FROM auth_nonces WHERE kind = ?1 AND token_hash = ?2",
+            [val_text(kind), val_text(target_hash)]
+        )
+        if expires_at <= now { return .None }
+        .Some(binding)
+    }
+}

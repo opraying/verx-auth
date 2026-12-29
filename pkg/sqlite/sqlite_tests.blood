@@ -1,0 +1,235 @@
+namespace auth.sqlite
+
+test "sqlite_auth_full_persistence_across_reopen" {
+    provide { std.sys.Host } {
+        let db_path = "/tmp/verx-auth-sqlite-test.db"
+        let _ = try std.sys.Fs.remove(db_path.clone())
+
+        let saved_session_token = ""
+        let saved_second_session_id = ""
+        let saved_otp_ticket = ""
+        let saved_otp_code = ""
+        let saved_oidc_state = ""
+        let saved_recovery_hash = ""
+        let otp_key = auth.otp.OtpKey.from_bytes(std.crypto.sha256(std.bytes.of_str("verx-auth-sqlite-test-key").view_of())) catch { _ => { assert(false); return } }
+        let rules = auth.session.SessionRules {}
+
+        // --- Phase 1: Write all auth entities to disk and close DB ---
+        let r1: Result<(), bsqlite.Error> = try {
+            provide {
+                SqliteDb.Open(db_path.clone()),
+                auth.core.Entropy.Deterministic(42u64),
+                auth.core.TestClock.Memory(1_700_000_000),
+                auth.otp.MailBox.Memory,
+            } {
+                provide {
+                    auth.core.WallClock.FromTestClock,
+                    auth.otp.MailSender.ToMailBox,
+                    SessionStoreSqlite,
+                    AccountStoreSqlite,
+                    OtpStoreSqlite,
+                    TotpStoreSqlite,
+                    PasskeyStoreSqlite,
+                } {
+                    provide { NonceStoreSqlite } {
+                        // 1. Account + External identity
+                        let acc = auth.otp.AccountStore.create_email_account("u_ray", "ray@studio.dev", 1_700_000_000) catch { _ => { assert(false); return } }
+                        assert(acc.user_id == "u_ray")
+                        auth.otp.AccountStore.link_external_explicit("u_ray", "github", "gh_123") catch { _ => { assert(false); return } }
+
+                        // 2. Two sessions (so we can test list_active + revoke_by_id + logout after reopen)
+                        let s1 = auth.session.start("u_ray", "Mac Studio", "", rules.clone()) catch { _ => { assert(false); return } }
+                        saved_session_token = s1.expose().to_owned()
+                        let _s2 = auth.session.start("u_ray", "iPhone", "", rules.clone()) catch { _ => { assert(false); return } }
+                        let active = auth.session.list_active("u_ray", saved_session_token.clone(), rules.clone()) catch { _ => { assert(false); return } }
+                        assert(active.len() == 2u64)
+                        for info in active {
+                            if !info.is_current {
+                                saved_second_session_id = info.session_id.clone()
+                            }
+                        }
+                        assert(!saved_second_session_id.is_empty())
+
+                        // 3. OTP challenge persisted before verify
+                        let otp_res = auth.otp.ask("new@studio.dev", "127.0.0.1", "", auth.otp.OtpRules {}, otp_key.clone()) catch { _ => { assert(false); return } }
+                        saved_otp_ticket = otp_res.expose().to_owned()
+                        saved_otp_code = auth.otp.MailBox.last_code("new@studio.dev") ?? ""
+                        assert(saved_otp_code.len() == 6u64)
+
+                        // 4. TOTP record with replay step + recovery hash
+                        saved_recovery_hash = auth.core.sha256_hex("rec-code-1")
+                        auth.totp.TotpStore.put(auth.totp.TotpRecord {
+                            user_id: "u_ray",
+                            secret_sealed: "sealed_secret_v1",
+                            algorithm: .Sha1,
+                            digits: 6u8,
+                            step_s: 30,
+                            last_accepted_step: .Some(100),
+                            recovery_salt: "salt_1",
+                            recovery_hashes: [saved_recovery_hash.clone(), auth.core.sha256_hex("rec-code-2")],
+                            created_at: 1_700_000_000,
+                        }) catch { _ => { assert(false); return } }
+
+                        // 5. Passkey with sign_count = 5
+                        auth.passkey.PasskeyStore.insert(auth.passkey.PasskeyRecord {
+                            credential_id: "cred_01",
+                            user_id: "u_ray",
+                            rp_id: "studio.dev",
+                            public_key: .Ed25519 { x: [9u8; 32] },
+                            sign_count: 5u32,
+                            backup_eligible: true,
+                            backup_state: false,
+                            created_at: 1_700_000_000,
+                        }) catch { _ => { assert(false); return } }
+
+                        // 6. OIDC state nonce
+                        let st = auth.core.NonceStore.issue("oidc_state", "verifier_abc", 300) catch { _ => { assert(false); return } }
+                        saved_oidc_state = st.expose().to_owned()
+                    }
+                }
+            }
+        }
+        assert(r1.is_ok())
+
+        // --- Phase 2: Reopen exact same SQLite file and verify everything survived ---
+        let r2: Result<(), bsqlite.Error> = try {
+            provide {
+                SqliteDb.Open(db_path.clone()),
+                auth.core.Entropy.Deterministic(99u64),
+                auth.core.TestClock.Memory(1_700_000_050),
+                auth.otp.MailBox.Memory,
+            } {
+                provide {
+                    auth.core.WallClock.FromTestClock,
+                    auth.otp.MailSender.ToMailBox,
+                    SessionStoreSqlite,
+                    AccountStoreSqlite,
+                    OtpStoreSqlite,
+                    TotpStoreSqlite,
+                    PasskeyStoreSqlite,
+                } {
+                    provide { NonceStoreSqlite } {
+                        // 1. Account & external identity survived
+                        let acc = auth.otp.AccountStore.find_by_email("ray@studio.dev") catch { _ => { assert(false); return } }
+                        assert(acc is .Some(_))
+                        let ext = auth.otp.AccountStore.resolve_external_no_auto_link("github", "gh_123", "ray@studio.dev") catch { _ => { assert(false); return } }
+                        assert(ext == .Some("u_ray"))
+
+                        // 2. Session who + list_active + revoke_by_id
+                        let who_opt = auth.session.who(saved_session_token.clone(), rules.clone()) catch { _ => { assert(false); return } }
+                        match who_opt {
+                            .Some(who) => assert(who.user_id == "u_ray")
+                            .None => assert(false)
+                        }
+                        let active = auth.session.list_active("u_ray", saved_session_token.clone(), rules.clone()) catch { _ => { assert(false); return } }
+                        assert(active.len() == 2u64)
+                        let revoked = auth.session.revoke_by_id("u_ray", saved_second_session_id.clone()) catch { _ => { assert(false); return } }
+                        assert(revoked)
+                        let active2 = auth.session.list_active("u_ray", saved_session_token.clone(), rules.clone()) catch { _ => { assert(false); return } }
+                        assert(active2.len() == 1u64)
+
+                        // 3. OTP verify succeeds across reopen!
+                        let verified = auth.otp.prove(saved_otp_ticket.clone(), saved_otp_code.clone(), auth.otp.OtpRules {}, otp_key.clone()) catch { _ => { assert(false); return } }
+                        assert(verified.email == "new@studio.dev")
+                        assert(verified.is_new_user)
+
+                        // 4. TOTP replay protection & recovery code consumption
+                        let replay = auth.totp.TotpStore.accept_step("u_ray", 100) catch { _ => { assert(false); return } }
+                        assert(!replay)
+                        let fresh_step = auth.totp.TotpStore.accept_step("u_ray", 101) catch { _ => { assert(false); return } }
+                        assert(fresh_step)
+                        let rec1 = auth.totp.TotpStore.consume_recovery_hash("u_ray", saved_recovery_hash.clone()) catch { _ => { assert(false); return } }
+                        assert(rec1)
+                        let rec2 = auth.totp.TotpStore.consume_recovery_hash("u_ray", saved_recovery_hash.clone()) catch { _ => { assert(false); return } }
+                        assert(!rec2)
+
+                        // 5. Passkey CAS monotonic sign_count
+                        let pk = auth.passkey.PasskeyStore.get("cred_01") catch { _ => { assert(false); return } }
+                        assert(pk is .Some(_))
+                        let bad_cas = auth.passkey.PasskeyStore.update_sign_count_cas("cred_01", 4u32, 6u32) catch { _ => { assert(false); return } }
+                        assert(!bad_cas)
+                        let ok_cas = auth.passkey.PasskeyStore.update_sign_count_cas("cred_01", 5u32, 6u32) catch { _ => { assert(false); return } }
+                        assert(ok_cas)
+
+                        // 6. OIDC state nonce consumed once, rejected second time
+                        let b1 = auth.core.NonceStore.consume("oidc_state", saved_oidc_state.clone()) catch { _ => { assert(false); return } }
+                        assert(b1 == .Some("verifier_abc"))
+                        let b2 = auth.core.NonceStore.consume("oidc_state", saved_oidc_state.clone()) catch { _ => { assert(false); return } }
+                        assert(b2 is .None)
+
+                        // 7. Logout current session
+                        auth.session.end(saved_session_token.clone()) catch { _ => { assert(false); return } }
+                    }
+                }
+            }
+        }
+        assert(r2.is_ok())
+
+        // --- Phase 3: Reopen a third time and verify logout & updates persisted ---
+        let r3: Result<(), bsqlite.Error> = try {
+            provide {
+                SqliteDb.Open(db_path.clone()),
+                auth.core.TestClock.Memory(1_700_000_060),
+            } {
+                provide {
+                    auth.core.WallClock.FromTestClock,
+                    SessionStoreSqlite,
+                    PasskeyStoreSqlite,
+                    TotpStoreSqlite,
+                } {
+                    let after_logout = auth.session.who(saved_session_token.clone(), rules.clone()) catch { _ => { assert(false); return } }
+                    assert(after_logout is .None)
+                    let pk = auth.passkey.PasskeyStore.get("cred_01") catch { _ => { assert(false); return } }
+                    match pk {
+                        .Some(rec) => assert(rec.sign_count == 6u32)
+                        .None => assert(false)
+                    }
+                    let totp_replay_after = auth.totp.TotpStore.accept_step("u_ray", 101) catch { _ => { assert(false); return } }
+                    assert(!totp_replay_after)
+                }
+            }
+        }
+        assert(r3.is_ok())
+
+        let _ = try std.sys.Fs.remove(db_path)
+    }
+}
+
+test "sqlite_auth_conflicts_and_memory_mode" {
+    provide { std.sys.Host } {
+        let r: Result<(), bsqlite.Error> = try {
+            provide {
+                SqliteDb.Memory,
+                auth.core.Entropy.Deterministic(7u64),
+                auth.core.TestClock.Memory(1_700_000_000),
+            } {
+                provide {
+                    auth.core.WallClock.FromTestClock,
+                    AccountStoreSqlite,
+                    PasskeyStoreSqlite,
+                } {
+                    let _ = auth.otp.AccountStore.create_email_account("u_1", "owner@studio.dev", 1_700_000_000) catch { _ => { assert(false); return } }
+                    // Unlinked external identity matching existing email MUST fail AccountLinkConflict
+                    let conflict: Result<Option<str>, auth.core.AuthError> = try auth.otp.AccountStore.resolve_external_no_auto_link("google", "sub_999", "owner@studio.dev")
+                    assert(conflict.is_err())
+
+                    // Duplicate passkey credential_id MUST fail AccountLinkConflict
+                    let rec = auth.passkey.PasskeyRecord {
+                        credential_id: "dup_cred",
+                        user_id: "u_1",
+                        rp_id: "studio.dev",
+                        public_key: .Es256 { x: [1u8; 32], y: [2u8; 32] },
+                        sign_count: 1u32,
+                        backup_eligible: false,
+                        backup_state: false,
+                        created_at: 1_700_000_000,
+                    }
+                    auth.passkey.PasskeyStore.insert(rec.clone()) catch { _ => { assert(false); return } }
+                    let dup: Result<(), auth.core.AuthError> = try auth.passkey.PasskeyStore.insert(rec)
+                    assert(dup.is_err())
+                }
+            }
+        }
+        assert(r.is_ok())
+    }
+}
