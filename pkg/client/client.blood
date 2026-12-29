@@ -1,6 +1,6 @@
 namespace auth.client
 
-/// Vault error taxonomy aligned with blood-objc caps/safe.
+/// Vault error taxonomy for platform keychain / secure enclave adapters.
 /// CRITICAL INVARIANT: NotNow means the device keychain/enclave is temporarily locked;
 /// callers MUST preserve session state and retry later — NEVER treat NotNow as signed out!
 @derive(Eq, Show)
@@ -13,7 +13,7 @@ pub enum VaultError {
     Failed { code: str },
 }
 
-/// Host-provided secret storage service (maps directly to blood-objc caps/safe).
+/// Host-provided secret storage service (maps to platform keychain / secure enclave).
 pub shareable service SecretVault {
     fn keep(key: str, value: str) fails { VaultError }
     fn read(key: str) -> str fails { VaultError }
@@ -332,6 +332,23 @@ pub struct BrowserPkceStart {
     pub code_challenge: str
 }
 
+priv fn pct_encode(s: str) -> str {
+    let hex_bytes = std.bytes.of_str("0123456789ABCDEF")
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in raw {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex_bytes[((b >> 4u8) & 0x0Fu8).to_u64()])
+            out.push(hex_bytes[(b & 0x0Fu8).to_u64()])
+        }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
 /// Start a system-browser / loopback PKCE S256 login flow.
 pub fn start_browser_pkce(
     authorize_endpoint: str,
@@ -343,10 +360,13 @@ pub fn start_browser_pkce(
     if !authorize_endpoint.starts_with("https://") {
         fail .ConfigurationError { code: "https_required" }
     }
+    if client_id.is_empty() || redirect_uri.is_empty() {
+        fail .InvalidInput { code: "pkce_params" }
+    }
     let verifier = auth.core.generate_token_32()?
     let challenge = auth.core.code_challenge_s256(verifier.expose().to_owned())?
     let state = auth.core.NonceStore.issue("client_pkce_state", "${client_id}|${redirect_uri}", ttl_s)?
-    let url = "${authorize_endpoint}?response_type=code&client_id=${client_id}&redirect_uri=${redirect_uri}&scope=${scope}&state=${state.expose()}&code_challenge=${challenge}&code_challenge_method=S256"
+    let url = "${authorize_endpoint}?response_type=code&client_id=${pct_encode(client_id)}&redirect_uri=${pct_encode(redirect_uri)}&scope=${pct_encode(scope)}&state=${pct_encode(state.expose().to_owned())}&code_challenge=${pct_encode(challenge)}&code_challenge_method=S256"
     BrowserPkceStart {
         authorization_url: url,
         state,

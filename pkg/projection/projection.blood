@@ -9,7 +9,7 @@ pub enum SqlParam {
     Null,
 }
 
-/// Parameterized SQL statement ready for SQLite / blood-objc data/database_sqlite.
+/// Parameterized SQL statement ready for SQLite or any relational database driver.
 @derive(Eq, Show)
 pub struct SqlStmt {
     pub sql: str

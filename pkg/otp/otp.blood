@@ -1,7 +1,7 @@
 namespace auth.otp
 
 /// Email OTP & rate-limiting rules (durations in seconds).
-/// Defaults match blood-objc server/sign_in & F3 auth report.
+/// Defaults enforce 10m TTL, 5 tries void, and dual per-email / per-source exponential backoff.
 pub struct OtpRules {
     /// Code & ticket TTL: 10 minutes (600s).
     pub ttl: i64 = 600

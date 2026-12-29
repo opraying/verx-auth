@@ -104,6 +104,9 @@ pub fn parse_authenticator_data(raw: [u8]) -> AuthenticatorData fails { auth.cor
     let user_verified = (flags & 0x04u8) != 0u8
     let backup_eligible = (flags & 0x08u8) != 0u8
     let backup_state = (flags & 0x10u8) != 0u8
+    if backup_state && !backup_eligible {
+        fail .InvalidInput { code: "auth_data_bs_without_be" }
+    }
     let attested_data_included = (flags & 0x40u8) != 0u8
     let extensions_included = (flags & 0x80u8) != 0u8
 
@@ -251,8 +254,9 @@ priv fn copy_32(v: Vec<u8>) -> [u8; 32] fails { auth.core.AuthError } {
     out
 }
 
-/// Parse a CBOR-encoded COSE_Key supporting Ed25519 (alg -8), ES256 (alg -7), and RS256 (alg -257).
-pub fn parse_cose_public_key(cbor: [u8]) -> CosePublicKey fails { auth.core.AuthError } {
+/// Parse a CBOR-encoded COSE_Key from the prefix of cbor, returning (key, bytes_consumed).
+/// Rejects duplicate map labels and excessive map counts.
+priv fn parse_cose_public_key_prefix(cbor: [u8]) -> (CosePublicKey, u64) fails { auth.core.AuthError } {
     if cbor.is_empty() {
         fail .InvalidInput { code: "cose_empty" }
     }
@@ -263,6 +267,9 @@ pub fn parse_cose_public_key(cbor: [u8]) -> CosePublicKey fails { auth.core.Auth
         fail .InvalidInput { code: "cose_not_map" }
     }
     let (count, start_pos) = cbor_read_arg(cbor, 1u64, ai)?
+    if count > 64u64 {
+        fail .InvalidInput { code: "cose_map_too_large" }
+    }
     let pos: u64 = start_pos
     let kty: Option<i64> = .None
     let alg: Option<i64> = .None
@@ -275,14 +282,17 @@ pub fn parse_cose_public_key(cbor: [u8]) -> CosePublicKey fails { auth.core.Auth
     while idx < count {
         let (label, vpos) = cbor_read_int(cbor, pos)?
         if label == 1 {
+            if kty is .Some(_) { fail .InvalidInput { code: "cose_dup_label" } }
             let (v, npos) = cbor_read_int(cbor, vpos)?
             kty = .Some(v)
             pos = npos
         } else if label == 3 {
+            if alg is .Some(_) { fail .InvalidInput { code: "cose_dup_label" } }
             let (v, npos) = cbor_read_int(cbor, vpos)?
             alg = .Some(v)
             pos = npos
         } else if label == -1 {
+            if crv is .Some(_) || p_neg1_bytes is .Some(_) { fail .InvalidInput { code: "cose_dup_label" } }
             if vpos < cbor.len() && (cbor[vpos] >> 5u8) == 2u8 {
                 let (b, npos) = cbor_read_bytes(cbor, vpos)?
                 p_neg1_bytes = .Some(b)
@@ -293,10 +303,12 @@ pub fn parse_cose_public_key(cbor: [u8]) -> CosePublicKey fails { auth.core.Auth
                 pos = npos
             }
         } else if label == -2 {
+            if p_neg2_bytes is .Some(_) { fail .InvalidInput { code: "cose_dup_label" } }
             let (b, npos) = cbor_read_bytes(cbor, vpos)?
             p_neg2_bytes = .Some(b)
             pos = npos
         } else if label == -3 {
+            if p_neg3_bytes is .Some(_) { fail .InvalidInput { code: "cose_dup_label" } }
             let (b, npos) = cbor_read_bytes(cbor, vpos)?
             p_neg3_bytes = .Some(b)
             pos = npos
@@ -314,7 +326,7 @@ pub fn parse_cose_public_key(cbor: [u8]) -> CosePublicKey fails { auth.core.Auth
         if c != 6 { fail .InvalidInput { code: "cose_bad_crv" } }
         let xb = p_neg2_bytes ?? fail .InvalidInput { code: "cose_missing_x" }
         let x = copy_32(xb)?
-        return .Ed25519 { x }
+        return (.Ed25519 { x }, pos)
     } else if k == 2 && a == COSE_ALG_ES256 {
         let c = crv ?? fail .InvalidInput { code: "cose_missing_crv" }
         if c != 1 { fail .InvalidInput { code: "cose_bad_crv" } }
@@ -322,16 +334,26 @@ pub fn parse_cose_public_key(cbor: [u8]) -> CosePublicKey fails { auth.core.Auth
         let yb = p_neg3_bytes ?? fail .InvalidInput { code: "cose_missing_y" }
         let x = copy_32(xb)?
         let y = copy_32(yb)?
-        return .Es256 { x, y }
+        return (.Es256 { x, y }, pos)
     } else if k == 3 && a == COSE_ALG_RS256 {
         let n = p_neg1_bytes ?? fail .InvalidInput { code: "cose_missing_n" }
         let e = p_neg2_bytes ?? fail .InvalidInput { code: "cose_missing_e" }
         if n.len() < 256u64 || e.is_empty() {
             fail .InvalidInput { code: "cose_rsa_weak" }
         }
-        return .Rs256 { n, e }
+        return (.Rs256 { n, e }, pos)
     }
     fail .InvalidInput { code: "cose_unsupported_alg" }
+}
+
+/// Parse a standalone CBOR-encoded COSE_Key supporting Ed25519 (alg -8), ES256 (alg -7), and RS256 (alg -257).
+/// Rejects trailing non-canonical bytes after the COSE_Key map.
+pub fn parse_cose_public_key(cbor: [u8]) -> CosePublicKey fails { auth.core.AuthError } {
+    let (key, consumed) = parse_cose_public_key_prefix(cbor)?
+    if consumed != cbor.len() {
+        fail .InvalidInput { code: "cose_trailing_bytes" }
+    }
+    key
 }
 
 priv fn cbor_push_uint(mut out: Vec<u8>, major: u8, val: u64) {
@@ -562,7 +584,10 @@ pub fn finish_registration(
     }
     let cid_bytes = ad.credential_id ?? fail .InvalidInput { code: "missing_cred_id" }
     let pk_cbor = ad.public_key_cbor ?? fail .InvalidInput { code: "missing_cose_key" }
-    let pub_key = parse_cose_public_key(pk_cbor.view_of())?
+    let (pub_key, consumed) = parse_cose_public_key_prefix(pk_cbor.view_of())?
+    if !ad.extensions_included && consumed != pk_cbor.len() {
+        fail .InvalidInput { code: "cose_trailing_bytes" }
+    }
 
     let cred_id = auth.core.b64url_encode(cid_bytes.view_of())
     let rec = PasskeyRecord {

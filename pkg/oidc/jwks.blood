@@ -143,7 +143,7 @@ pub fn parse_cache_control(header: str) -> CacheDirectives {
         let trimmed = ascii_lower(part.trim())
         if trimmed == "no-store" {
             res.no_store = true
-        } else if trimmed == "no-cache" {
+        } else if trimmed == "no-cache" || trimmed.starts_with("no-cache=") {
             res.no_cache = true
         } else if trimmed.starts_with("s-maxage=") {
             let v = std.num.parse_i64(trimmed[9..trimmed.len()].clone()) ?? -1
@@ -215,6 +215,14 @@ pub layer JwksCache.Memory: JwksCache needs { auth.core.WallClock } {
                     issuer: issuer.clone(),
                     jwks: jwks.clone(),
                     expires_at: now + ttl,
+                    last_refresh_at: now,
+                })
+            } else {
+                // Preserve last_refresh_at sentinel so no-store/no-cache does not bypass anti-stampede cooldown
+                next.push(JwksCacheEntry {
+                    issuer: issuer.clone(),
+                    jwks: Jwks { keys: [] },
+                    expires_at: 0,
                     last_refresh_at: now,
                 })
             }

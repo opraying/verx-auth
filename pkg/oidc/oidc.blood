@@ -110,7 +110,7 @@ pub fn github_preset() -> ProviderPreset {
 pub const APPLE_CLIENT_SECRET_MAX_TTL_S: i64 = 15_552_000
 
 /// Unsigned ES256 JWT header/payload signing input for Apple client_secret.
-/// Hosts sign signing_input with their Apple P-256 private key (e.g., via blood-objc jose/OpenSSL)
+/// Hosts sign signing_input with their Apple P-256 private key (e.g., via a JOSE/OpenSSL layer)
 /// and append "." + base64url(signature).
 @derive(Eq, Show)
 pub struct AppleClientSecretInput {
@@ -120,6 +120,12 @@ pub struct AppleClientSecretInput {
     pub expires_at: i64
 }
 
+priv fn is_safe_json_ident(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    if raw.is_empty() { return false }
+    raw.all({ b => b > 0x1Fu8 && b != 0x7Fu8 && b != '"' && b != '\\' })
+}
+
 pub fn build_apple_client_secret_input(
     team_id: str,
     key_id: str,
@@ -127,7 +133,7 @@ pub fn build_apple_client_secret_input(
     now_s: i64,
     ttl_s: i64
 ) -> AppleClientSecretInput fails { auth.core.AuthError } {
-    if team_id.is_empty() || key_id.is_empty() || client_id.is_empty() {
+    if !is_safe_json_ident(team_id) || !is_safe_json_ident(key_id) || !is_safe_json_ident(client_id) {
         fail .ConfigurationError { code: "apple_secret_params" }
     }
     if ttl_s <= 0 || ttl_s > APPLE_CLIENT_SECRET_MAX_TTL_S {
@@ -259,9 +265,14 @@ priv fn parse_urlencoded_pairs(raw: str) -> Vec<(str, str)> fails { auth.core.Au
     }
     for pair in clean.split("&") {
         if pair.is_empty() { continue }
-        let parts: Vec<str> = [p.clone() for p in pair.split("=")]
-        let k = form_decode(parts[0].clone())?
-        let v = if parts.len() >= 2u64 { form_decode(parts[1].clone())? } else { "" }
+        let eq_idx = pair.find("=") catch { _ => pair.len() }
+        let (raw_k, raw_v) = if eq_idx < pair.len() {
+            (pair[0..eq_idx].clone(), pair[(eq_idx + 1u64)..pair.len()].clone())
+        } else {
+            (pair.clone(), "")
+        }
+        let k = form_decode(raw_k)?
+        let v = form_decode(raw_v)?
         out.push((k, v))
     }
     out
@@ -344,7 +355,7 @@ pub fn parse_form_post_callback(
 
 /// Pluggable JWS signature verifier (caps: []).
 /// Built-in JwsVerifier.Default verifies EdDSA (OKP Ed25519) and HS256 natively in pure Blood;
-/// hosts plug in ES256/RS256 via blood-objc jose/OpenSSL.
+/// hosts plug in ES256/RS256 via a JOSE/OpenSSL layer.
 pub shareable service JwsVerifier {
     fn verify(
         alg: str,
@@ -447,6 +458,23 @@ pub fn verify_id_token(
     }
     let kid = hcur.opt_str("kid") catch { _ => .None }
 
+    if opts.clock_skew_s < 0 {
+        fail .ConfigurationError { code: "oidc_clock_skew" }
+    }
+    match key {
+        .Some(jwk) => {
+            match jwk.alg {
+                .Some(jwk_alg) => {
+                    if jwk_alg != alg {
+                        fail .InvalidCredentials
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
     let signing_input_str = "${parts[0]}.${parts[1]}"
     let sig_ok = JwsVerifier.verify(
         alg.clone(),
@@ -499,11 +527,17 @@ pub fn verify_id_token(
     if !aud_matches {
         fail .InvalidCredentials
     }
-    let azp = pcur.opt_str("azp") catch { _ => .None }
-    if aud_list.len() > 1u64 {
-        let azp_val = azp.clone() ?? fail .InvalidCredentials
-        if azp_val != opts.expected_client_id {
-            fail .InvalidCredentials
+    let azp = pcur.opt_str("azp") catch { _ => fail .InvalidCredentials }
+    match azp {
+        .Some(azp_val) => {
+            if azp_val != opts.expected_client_id {
+                fail .InvalidCredentials
+            }
+        }
+        .None => {
+            if aud_list.len() > 1u64 {
+                fail .InvalidCredentials
+            }
         }
     }
 
@@ -513,7 +547,7 @@ pub fn verify_id_token(
     if now - opts.clock_skew_s >= exp {
         fail .InvalidCredentials
     }
-    let nbf = pcur.opt_i64("nbf") catch { _ => .None }
+    let nbf = pcur.opt_i64("nbf") catch { _ => fail .InvalidCredentials }
     match nbf {
         .Some(v) => {
             if v > now + opts.clock_skew_s {
@@ -522,7 +556,7 @@ pub fn verify_id_token(
         }
         .None => {}
     }
-    let iat = pcur.opt_i64("iat") catch { _ => .None }
+    let iat = pcur.opt_i64("iat") catch { _ => fail .InvalidCredentials }
     match iat {
         .Some(v) => {
             if v > now + opts.clock_skew_s {

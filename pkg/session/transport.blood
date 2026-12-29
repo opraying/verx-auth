@@ -7,6 +7,38 @@ pub struct AuthenticatedRequest {
     pub via_cookie: bool
 }
 
+/// Parse a named cookie value from an HTTP Cookie header (e.g. "a=1; __Host-session=tok; b=2").
+/// Trims surrounding whitespace, splits only on the first '=', unwraps optional double quotes,
+/// and returns None if missing or empty.
+pub fn parse_cookie(cookie_header: str, name: str) -> Option<str> {
+    if name.is_empty() {
+        return .None
+    }
+    for part in cookie_header.split(";") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq_idx = trimmed.find("=") catch { _ => trimmed.len() }
+        if eq_idx < trimmed.len() {
+            let k = trimmed[0..eq_idx].trim()
+            if k == name {
+                let v = trimmed[(eq_idx + 1u64)..trimmed.len()].trim().clone()
+                let unquoted = if v.len() >= 2u64 && v.starts_with("\"") && v.ends_with("\"") {
+                    v[1u64..(v.len() - 1u64)].trim().clone()
+                } else {
+                    v
+                }
+                if unquoted.is_empty() {
+                    return .None
+                }
+                return .Some(unquoted)
+            }
+        }
+    }
+    .None
+}
+
 /// Parse an HTTP Authorization: Bearer <token> header (case-insensitive scheme).
 pub fn parse_bearer(auth_header: str) -> Option<str> {
     let trimmed = auth_header.trim()
@@ -57,10 +89,10 @@ pub fn check_csrf(
     if m == "get" || m == "head" || m == "options" {
         return
     }
-    if sec_fetch_site is .Some(f) && f != "same-origin" {
+    if sec_fetch_site is .Some(f) && std.text.ascii_lower_str(f.trim()) != "same-origin" {
         fail .CrossSiteForbidden
     }
-    if origin is .Some(o) && o != expected_site.text() {
+    if origin is .Some(o) && o.trim() != expected_site.text() {
         fail .CrossSiteForbidden
     }
     if has_cookie && sec_fetch_site is .None && origin is .None {

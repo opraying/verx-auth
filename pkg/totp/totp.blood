@@ -121,7 +121,7 @@ pub fn totp_at(secret: [u8], now_s: i64, cfg: TotpConfig) -> str fails { auth.co
 pub fn verify_totp_code(secret: [u8], code: str, now_s: i64, cfg: TotpConfig) -> Option<i64> fails { auth.core.AuthError } {
     cfg.validate()?
     if now_s < 0 {
-        return .None
+        fail .InvalidInput { code: "totp_negative_time" }
     }
     if code.len() != (cfg.digits.to_u64()) {
         return .None
@@ -190,7 +190,7 @@ pub fn normalize_recovery_code(raw: str) -> str {
     let bytes = std.bytes.of_str(raw)
     let out: Vec<u8> = Vec.new<u8>()
     for b in bytes {
-        if b == '-' || b == ' ' {
+        if b == '-' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
             // skip separator
         } else if b >= 'a' && b <= 'z' {
             out.push(b - 32u8)
@@ -348,7 +348,8 @@ pub layer TotpStore.Memory: TotpStore {
                 if r.user_id == user_id {
                     let kept_hashes: Vec<str> = Vec.new<str>()
                     for h in r.recovery_hashes {
-                        if !consumed && auth.core.ct_eq(h, code_hash) {
+                        let eq = auth.core.ct_eq(h, code_hash)
+                        if !consumed && eq {
                             consumed = true
                         } else {
                             kept_hashes.push(h.clone())
