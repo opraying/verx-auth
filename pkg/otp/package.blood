@@ -1,0 +1,9 @@
+/// auth.otp — Ticket-bound 6-digit email OTP, backoff rate limiting, and no-auto-link accounts (caps: []).
+Package {
+    name: "auth.otp"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core", source: .Path { path: "../core" } }
+    ]
+}

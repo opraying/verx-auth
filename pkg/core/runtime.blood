@@ -1,0 +1,71 @@
+namespace auth.core
+
+/// Pure capability-free entropy service.
+/// Production hosts provide a layer backed by std.sys.Random;
+/// tests use Entropy.Deterministic for reproducible runs.
+pub shareable service Entropy {
+    fn bytes(n: u64) -> Vec<u8> fails { AuthError }
+}
+
+/// Deterministic SHA-256 counter-mode DRBG for pure caps:[] testing.
+pub layer Entropy.Deterministic(seed: u64): Entropy {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { AuthError } {
+        let out: Vec<u8> = Vec.new<u8>()
+        while out.len() < n {
+            let ctr: u64 = std.sync.Shared.with_mutex(counter) { mut c =>
+                let cur = c
+                c = c + 1u64
+                cur
+            }
+            let block: [u8; 32] = std.crypto.sha256(std.bytes.of_str("verx-auth-drbg|${seed}|${ctr}").view_of())
+            let i: u64 = 0u64
+            while i < 32u64 && out.len() < n {
+                out.push(block[i])
+                i = i + 1u64
+            }
+        }
+        out
+    }
+}
+
+/// Pure capability-free wall clock service returning Unix epoch seconds.
+pub shareable service WallClock {
+    fn now_s() -> i64
+}
+
+/// Mutable test clock service for deterministic expiry, backoff, and touch-debounce tests.
+pub shareable service TestClock {
+    fn now_s() -> i64
+    fn set(ts: i64)
+    fn advance(delta_s: i64)
+}
+
+pub layer TestClock.Memory(initial_s: i64): TestClock {
+    let inner: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex(initial_s)
+
+    fn now_s() -> i64 {
+        std.sync.Shared.with_mutex(inner) { cur => cur }
+    }
+
+    fn set(ts: i64) {
+        std.sync.Shared.with_mutex(inner) { mut cur => cur = ts }
+    }
+
+    fn advance(delta_s: i64) {
+        std.sync.Shared.with_mutex(inner) { mut cur => cur = cur + delta_s }
+    }
+}
+
+pub layer WallClock.FromTestClock: WallClock needs { TestClock } {
+    fn now_s() -> i64 {
+        TestClock.now_s()
+    }
+}
+
+pub layer WallClock.Fixed(ts: i64): WallClock {
+    fn now_s() -> i64 {
+        ts
+    }
+}

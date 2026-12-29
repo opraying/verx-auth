@@ -1,0 +1,191 @@
+namespace auth.core
+
+/// Key entry inside SecretKeyRing.
+pub struct KeySlot {
+    pub kid: str
+    priv key: [u8; 32]
+}
+
+/// Versioned AEAD keyring (ChaCha20-Poly1305) supporting zero-downtime key rotation.
+///
+/// Envelope format: v1.<kid>.<nonce_b64url>.<ciphertext_and_tag_b64url>
+/// Authenticated Additional Data (AAD) binds version, kid, and caller AAD so
+/// neither kid-swapping nor AAD tampering can pass decryption.
+pub struct SecretKeyRing {
+    priv primary: str
+    priv slots: Vec<KeySlot>
+}
+
+priv fn is_valid_kid(kid: str) -> bool {
+    let raw = std.bytes.of_str(kid)
+    if raw.len() == 0u64 || raw.len() > 64u64 {
+        return false
+    }
+    raw.all({ c =>
+        (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') ||
+        c == '-' || c == '_'
+    })
+}
+
+priv fn is_weak_key(key: [u8; 32]) -> bool {
+    let first = key[0]
+    let i: u64 = 1u64
+    while i < 32u64 {
+        if key[i] != first { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Parse a 32-byte key from a 64-char hex string (rejects weak all-equal keys).
+pub fn parse_key_hex(hex: str) -> [u8; 32] fails { AuthError } {
+    let bytes = std.enc.hex_decode_vec(hex) catch { _ => fail .ConfigurationError { code: "key_hex" } }
+    if bytes.len() != 32u64 {
+        fail .ConfigurationError { code: "key_length" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bytes[i]
+        i = i + 1u64
+    }
+    if is_weak_key(out) {
+        fail .ConfigurationError { code: "key_weak" }
+    }
+    out
+}
+
+/// Create a SecretKeyRing with a single primary key.
+pub fn SecretKeyRing.new(primary_kid: str, primary_key: [u8; 32]) -> SecretKeyRing fails { AuthError } {
+    if !is_valid_kid(primary_kid) {
+        fail .ConfigurationError { code: "invalid_kid" }
+    }
+    if is_weak_key(primary_key) {
+        fail .ConfigurationError { code: "key_weak" }
+    }
+    let slots: Vec<KeySlot> = Vec.new<KeySlot>()
+    slots.push(KeySlot { kid: primary_kid.clone(), key: primary_key })
+    SecretKeyRing { primary: primary_kid.clone(), slots }
+}
+
+pub fn SecretKeyRing.primary_kid(r: SecretKeyRing) -> str {
+    r.primary.clone()
+}
+
+/// Add a secondary decryption key (primary key unchanged).
+pub fn SecretKeyRing.with_key(r: SecretKeyRing, kid: str, key: [u8; 32]) -> SecretKeyRing fails { AuthError } {
+    if !is_valid_kid(kid) {
+        fail .ConfigurationError { code: "invalid_kid" }
+    }
+    if is_weak_key(key) {
+        fail .ConfigurationError { code: "key_weak" }
+    }
+    let next: Vec<KeySlot> = Vec.new<KeySlot>()
+    for s in r.slots {
+        if s.kid == kid {
+            fail .ConfigurationError { code: "duplicate_kid" }
+        }
+        next.push(KeySlot { kid: s.kid.clone(), key: s.key })
+    }
+    next.push(KeySlot { kid: kid.clone(), key })
+    SecretKeyRing { primary: r.primary.clone(), slots: next }
+}
+
+/// Rotate to a new primary key while retaining all previous keys for decryption.
+pub fn SecretKeyRing.rotate(r: SecretKeyRing, new_kid: str, new_key: [u8; 32]) -> SecretKeyRing fails { AuthError } {
+    let updated = r.with_key(new_kid.clone(), new_key)?
+    SecretKeyRing { primary: new_kid.clone(), slots: updated.slots }
+}
+
+priv fn SecretKeyRing.find_key(r: SecretKeyRing, kid: str) -> Option<[u8; 32]> {
+    for s in r.slots {
+        if s.kid == kid {
+            return .Some(s.key)
+        }
+    }
+    .None
+}
+
+priv fn build_bound_aad(kid: str, caller_aad: [u8]) -> Vec<u8> {
+    let bound: Vec<u8> = std.bytes.of_str("v1|${kid}|")
+    let i: u64 = 0u64
+    while i < caller_aad.len() {
+        bound.push(caller_aad[i])
+        i = i + 1u64
+    }
+    bound
+}
+
+/// Seal plaintext bytes with the primary key and caller AAD.
+pub fn SecretKeyRing.seal(r: SecretKeyRing, plain: [u8], aad: [u8]) -> str needs { Entropy } fails { AuthError } {
+    let key = r.find_key(r.primary) ?? fail .ConfigurationError { code: "missing_primary" }
+    let nonce_vec = Entropy.bytes(12u64)?
+    if nonce_vec.len() != 12u64 {
+        fail .Unavailable { code: "entropy_short" }
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        nonce[i] = nonce_vec[i]
+        i = i + 1u64
+    }
+    let bound_aad = build_bound_aad(r.primary, aad)
+    let ct = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, bound_aad.view_of(), plain, mut ct) catch {
+        _ => fail .CryptoError { code: "seal_failed" }
+    }
+    "v1.${r.primary}.${b64url_encode(nonce[..])}.${b64url_encode(ct.view_of())}"
+}
+
+/// Open a versioned envelope with caller AAD.
+pub fn SecretKeyRing.open(r: SecretKeyRing, envelope: str, aad: [u8]) -> Vec<u8> fails { AuthError } {
+    let parts: Vec<str> = [p.clone() for p in envelope.split(".")]
+    if parts.len() != 4u64 || parts[0] != "v1" {
+        fail .CryptoError { code: "bad_envelope" }
+    }
+    let kid = parts[1].clone()
+    if !is_valid_kid(kid) {
+        fail .CryptoError { code: "bad_kid" }
+    }
+    let key = r.find_key(kid) ?? fail .CryptoError { code: "unknown_kid" }
+    let nonce_vec = b64url_decode(parts[2]) catch { _ => fail .CryptoError { code: "bad_nonce" } }
+    if nonce_vec.len() != 12u64 {
+        fail .CryptoError { code: "bad_nonce_len" }
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        nonce[i] = nonce_vec[i]
+        i = i + 1u64
+    }
+    let ct = b64url_decode(parts[3]) catch { _ => fail .CryptoError { code: "bad_ciphertext" } }
+    if ct.len() < 16u64 {
+        fail .CryptoError { code: "truncated_ciphertext" }
+    }
+    let bound_aad = build_bound_aad(kid, aad)
+    let plain = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, nonce, bound_aad.view_of(), ct.view_of(), mut plain) catch {
+        _ => fail .CryptoError { code: "auth_failed" }
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    let v = plain.view_of()
+    let k: u64 = 0u64
+    while k < v.len() {
+        out.push(v[k])
+        k = k + 1u64
+    }
+    out
+}
+
+/// Seal a UTF-8 string secret.
+pub fn SecretKeyRing.seal_str(r: SecretKeyRing, plain: str, aad: str) -> str needs { Entropy } fails { AuthError } {
+    r.seal(std.bytes.of_str(plain).view_of(), std.bytes.of_str(aad).view_of())?
+}
+
+/// Open a UTF-8 string secret.
+pub fn SecretKeyRing.open_str(r: SecretKeyRing, envelope: str, aad: str) -> str fails { AuthError } {
+    let bytes = r.open(envelope, std.bytes.of_str(aad).view_of())?
+    std.text.from_utf8(bytes) catch { _ => fail .CryptoError { code: "invalid_utf8" } }
+}

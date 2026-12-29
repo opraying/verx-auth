@@ -1,0 +1,109 @@
+namespace example.quickstart
+
+priv fn log_line(msg: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${msg}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    run_demo() catch { e => {
+        std.sys.Stdio.eprintln("quickstart failed: ${e}")
+        return 1u8
+    } }
+    0u8
+}
+
+priv fn run_demo() needs { std.sys.Stdio } fails { auth.core.AuthError } {
+    let site = auth.core.Site.of("https://app.verx.dev")?
+    let otp_rules = auth.otp.OtpRules {}
+    let sess_rules = auth.session.SessionRules {}
+    let otp_key = auth.otp.OtpKey.from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+
+    provide {
+        auth.core.Entropy.Deterministic(2026u64),
+        auth.core.TestClock.Memory(1_766_980_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.session.SessionStore.Memory,
+            auth.otp.OtpStore.Memory,
+            auth.otp.AccountStore.Memory,
+            auth.otp.MailBox.Memory,
+        } {
+            provide { auth.otp.MailSender.ToMailBox } {
+                // 1. Request a 6-digit email OTP bound to a requester ticket
+                let ticket = auth.otp.ask("Ray@Verx.Dev", "198.51.100.7", "", otp_rules, otp_key)?
+                let code = auth.otp.MailBox.last_code("ray@verx.dev") ?? ""
+                log_line("[1/5] OTP issued for ray@verx.dev (code_len=${code.len()}, ttl=${otp_rules.ttl}s)")
+
+                // 2. Verify code + ticket -> resolves opaque random user_id
+                let verified = auth.otp.prove(ticket.expose().to_owned(), code, otp_rules, otp_key)?
+                log_line("[2/5] OTP verified -> user_id=${verified.user_id} (new=${verified.is_new_user})")
+
+                // 3. Mint an opaque 32-byte session (only SHA-256 stored)
+                let tok = auth.session.start(verified.user_id.clone(), "MacBook Studio", "", sess_rules)?
+                let raw_tok = tok.expose().to_owned()
+                let cookie = auth.session.format_set_cookie(site, raw_tok.clone(), sess_rules.longest)
+                log_line("[3/5] Session started (cookie=${auth.session.cookie_name(site)}, header_len=${cookie.len()})")
+
+                // 4. Authenticate requests: same-origin cookie POST & native app Bearer POST
+                let web_req = auth.session.authenticate_request(
+                    "POST",
+                    .Some(raw_tok.clone()),
+                    .None,
+                    .Some("https://app.verx.dev"),
+                    .Some("same-origin"),
+                    site,
+                    sess_rules,
+                )?
+                let web_sess = auth.session.require_fresh(web_req.session)?
+                let app_req = auth.session.authenticate_request(
+                    "POST",
+                    .None,
+                    .Some("Bearer ${raw_tok}"),
+                    .None,
+                    .None,
+                    site,
+                    sess_rules,
+                )?
+                let app_sess = auth.session.require_session(app_req.session)?
+                log_line("[4/5] Verified web(fresh=${web_sess.fresh}) & bearer(user=${app_sess.user_id})")
+
+                // 5. Boundary handoff to verx-sync (sync.issuer):
+                //    verx-auth proves identity and yields opaque account_id = app_sess.user_id.
+                //    verx-sync's sync.issuer accepts account_id to mint Ed25519 device-seat Leases.
+                let k1 = auth.core.parse_key_hex("101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f")?
+                let k2 = auth.core.parse_key_hex("2f2e2d2c2b2a292827262524232221201f1e1d1c1b1a19181716151413121110")?
+                let ring = auth.core.SecretKeyRing.new("k1", k1)?.rotate("k2", k2)?
+                let sealed = ring.seal_str("sync-handoff:${app_sess.user_id}", "verx-auth->verx-sync")?
+                let opened = ring.open_str(sealed, "verx-auth->verx-sync")?
+
+                // Revoke all sessions on sign-out
+                auth.session.end_all(verified.user_id)?
+                assert((auth.session.who(raw_tok, sess_rules)?) is .None)
+                log_line("[5/5] KeyRing handoff ok (${opened}) & end_all revoked all sessions.")
+            }
+        }
+    }
+}
+
+test "quickstart_runs_cleanly" {
+    let site = auth.core.Site.of("https://app.verx.dev")?
+    let otp_rules = auth.otp.OtpRules {}
+    let sess_rules = auth.session.SessionRules {}
+    let otp_key = auth.otp.OtpKey.from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    provide { auth.core.Entropy.Deterministic(2026u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.session.SessionStore.Memory, auth.otp.OtpStore.Memory, auth.otp.AccountStore.Memory, auth.otp.MailBox.Memory } {
+            provide { auth.otp.MailSender.ToMailBox } {
+                let ticket = auth.otp.ask("ray@verx.dev", "198.51.100.7", "", otp_rules, otp_key)?
+                let code = auth.otp.MailBox.last_code("ray@verx.dev") ?? ""
+                let v = auth.otp.prove(ticket.expose().to_owned(), code, otp_rules, otp_key)?
+                let tok = auth.session.start(v.user_id.clone(), "Mac", "", sess_rules)?
+                let req = auth.session.authenticate_request("POST", .Some(tok.expose().to_owned()), .None, .Some("https://app.verx.dev"), .Some("same-origin"), site, sess_rules)?
+                let s = auth.session.require_fresh(req.session)?
+                assert(s.user_id == v.user_id)
+                auth.session.end_all(v.user_id)?
+                assert((auth.session.who(tok.expose().to_owned(), sess_rules)?) is .None)
+            }
+        }
+    }
+}

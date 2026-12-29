@@ -1,0 +1,516 @@
+namespace auth.otp
+
+/// Email OTP & rate-limiting rules (durations in seconds).
+/// Defaults match blood-objc server/sign_in & F3 auth report.
+pub struct OtpRules {
+    /// Code & ticket TTL: 10 minutes (600s).
+    pub ttl: i64 = 600
+    /// Maximum wrong guesses before the ticket is voided: 5.
+    pub max_tries: i64 = 5
+    /// Free sends per email before exponential backoff kicks in: 3.
+    pub email_burst: i64 = 3
+    /// Free sends per source (IP/client) before exponential backoff: 20.
+    pub source_burst: i64 = 20
+    /// First backoff wait after exceeding burst: 60s.
+    pub first_wait: i64 = 60
+    /// Maximum backoff cap: 1 hour (3,600s).
+    pub max_wait: i64 = 3_600
+    /// Quiet period after which rate-limit counters reset: 24 hours (86,400s).
+    pub calm: i64 = 86_400
+}
+
+/// 32-byte server HMAC key used to blind OTP digests and rate-limit buckets.
+/// Prevents offline brute-force of the 1,000,000 6-digit space if the DB is leaked.
+pub struct OtpKey {
+    priv bytes: [u8; 32]
+}
+
+pub fn OtpKey.from_bytes(bytes: [u8; 32]) -> OtpKey fails { auth.core.AuthError } {
+    let first = bytes[0]
+    let all_same = true
+    let i: u64 = 1u64
+    while i < 32u64 {
+        if bytes[i] != first { all_same = false }
+        i = i + 1u64
+    }
+    if all_same {
+        fail .ConfigurationError { code: "otp_key_weak" }
+    }
+    OtpKey { bytes }
+}
+
+pub fn OtpKey.from_hex(hex: str) -> OtpKey fails { auth.core.AuthError } {
+    let bytes = auth.core.parse_key_hex(hex)?
+    OtpKey { bytes }
+}
+
+pub fn OtpKey.mark(k: OtpKey, domain: str, value: str) -> str {
+    std.enc.hex_32(std.crypto.hmac_sha256(k.bytes[..], std.bytes.of_str("auth.otp|${domain}|${value}").view_of()))
+}
+
+/// Strict email normalization: trim, ASCII lowercase, RFC-safe local & domain labels.
+/// Rejects CRLF/control chars, double dots, leading/trailing dots/hyphens, or missing TLD dot.
+pub fn normalize_email(raw: str) -> Option<str> {
+    let a = std.text.ascii_lower_str(raw.trim())
+    if a.is_empty() || a.len() > 254u64 {
+        return .None
+    }
+    let at = a.find("@") ?? return .None
+    let who = a[0..at].clone()
+    let place = a[(at + 1u64)..a.len()].clone()
+    if who.is_empty() || who.len() > 64u64 || who.starts_with(".") || who.ends_with(".") || who.contains("..") {
+        return .None
+    }
+    if !std.bytes.of_str(who).all({ c =>
+        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '.' || c == '-' || c == '_' || c == '+' ||
+        c == '\'' || c == '&' || c == '=' || c == '/' || c == '~'
+    }) {
+        return .None
+    }
+    let parts: Vec<str> = [p.clone() for p in place.split(".")]
+    if parts.len() < 2u64 {
+        return .None
+    }
+    for p in parts {
+        if p.is_empty() || p.len() > 63u64 || p.starts_with("-") || p.ends_with("-") ||
+            !std.bytes.of_str(p).all({ c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' }) {
+            return .None
+        }
+    }
+    .Some(a)
+}
+
+/// Persisted OTP challenge row (holds only ticket_hash and HMAC code_digest).
+@derive(Eq, Show)
+pub struct OtpChallenge {
+    pub ticket_hash: str
+    pub email: str
+    pub code_digest: str
+    pub expires_at: i64
+    pub tries_left: i64
+}
+
+/// Persisted rate-limit bucket row.
+@derive(Eq, Show)
+pub struct RateLimitRecord {
+    pub bucket: str
+    pub times: i64
+    pub free_at: i64
+    pub asked_at: i64
+}
+
+/// Persisted user account (opaque random user_id, never derived from email).
+@derive(Eq, Show)
+pub struct Account {
+    pub user_id: str
+    pub email: str
+    pub created_at: i64
+}
+
+/// Explicit external identity binding (e.g. Apple/Google/Passkey).
+@derive(Eq, Show)
+pub struct ExternalIdentity {
+    pub user_id: str
+    pub provider: str
+    pub subject: str
+}
+
+/// Outbound OTP email payload.
+pub struct OtpLetter {
+    pub to: str
+    pub code: std.Redacted<str>
+    pub ttl_seconds: i64
+}
+
+/// Successful OTP verification outcome.
+@derive(Eq, Show)
+pub struct OtpVerified {
+    pub user_id: str
+    pub email: str
+    pub is_new_user: bool
+}
+
+/// Host-provided OTP challenge & rate-limit store (caps: []).
+pub shareable service OtpStore {
+    /// Atomically check & increment a rate-limit bucket.
+    /// Returns 0 if allowed, or retry_after_s (> 0) if blocked.
+    fn check_and_record_rate(bucket: str, burst: i64, now_s: i64, rules: OtpRules) -> i64 fails { auth.core.AuthError }
+    /// Replace any prior ticket (if non-empty), insert challenge, and prune expired rows.
+    fn put_challenge(challenge: OtpChallenge, replace_ticket_hash: str, now_s: i64, calm_s: i64) fails { auth.core.AuthError }
+    /// Atomically consume a guess against ticket_hash.
+    /// Decrements tries_left on every attempt; voids when tries_left hits 0;
+    /// deletes and returns Some(email) only on exact digest match while valid.
+    fn consume_challenge(ticket_hash: str, code_digest: str, now_s: i64) -> Option<str> fails { auth.core.AuthError }
+}
+
+/// Host-provided account store enforcing opaque user_id & no automatic email account linking.
+pub shareable service AccountStore {
+    fn find_by_email(email: str) -> Option<Account> fails { auth.core.AuthError }
+    fn create_email_account(user_id: str, email: str, now_s: i64) -> Account fails { auth.core.AuthError }
+    fn get_by_id(user_id: str) -> Option<Account> fails { auth.core.AuthError }
+    /// Explicitly bind an external (provider, subject) to an already-authenticated user_id.
+    /// Fails AccountLinkConflict (409) if already bound to a different user_id.
+    fn link_external_explicit(user_id: str, provider: str, subject: str) fails { auth.core.AuthError }
+    /// Resolve an external login WITHOUT automatic account linking by email.
+    /// - If (provider, subject) is already linked, returns Some(user_id).
+    /// - If unlinked and email already belongs to an existing account, fails AccountLinkConflict (409).
+    /// - Otherwise returns None (caller may create a fresh account).
+    fn resolve_external_no_auto_link(provider: str, subject: str, email: str) -> Option<str> fails { auth.core.AuthError }
+}
+
+/// Host-provided outbound email sender (caps: []).
+pub shareable service MailSender {
+    fn send_otp(letter: OtpLetter) fails { auth.core.AuthError }
+}
+
+/// In-memory mailbox service for inspecting sent OTPs in tests & quickstart.
+pub shareable service MailBox {
+    fn record(to: str, code: str, ttl_s: i64)
+    fn last_code(to: str) -> Option<str>
+    fn sent_count() -> u64
+}
+
+@derive(Eq, Show)
+pub struct RecordedMail {
+    pub to: str
+    pub code: str
+    pub ttl_s: i64
+}
+
+pub layer MailBox.Memory: MailBox {
+    let inbox: std.sync.Shared<std.sync.Mutex<Vec<RecordedMail>>> = std.sync.Shared.new_mutex(Vec.new<RecordedMail>())
+
+    fn record(to: str, code: str, ttl_s: i64) {
+        std.sync.Shared.with_mutex(inbox) { mut xs =>
+            xs.push(RecordedMail { to: to.clone(), code: code.clone(), ttl_s })
+        }
+    }
+
+    fn last_code(to: str) -> Option<str> {
+        std.sync.Shared.with_mutex(inbox) { xs =>
+            let found: Option<str> = .None
+            for m in xs {
+                if m.to == to {
+                    found = .Some(m.code.clone())
+                }
+            }
+            found
+        }
+    }
+
+    fn sent_count() -> u64 {
+        std.sync.Shared.with_mutex(inbox) { xs => xs.len() }
+    }
+}
+
+pub layer MailSender.ToMailBox: MailSender needs { MailBox } {
+    fn send_otp(letter: OtpLetter) fails { auth.core.AuthError } {
+        MailBox.record(letter.to.clone(), letter.code.expose().to_owned(), letter.ttl_seconds)
+    }
+}
+
+priv fn compute_backoff(times_after: i64, burst: i64, rules: OtpRules) -> i64 {
+    if times_after < burst {
+        return 0
+    }
+    let shift = std.num.min(times_after - burst, 20)
+    let wait = rules.first_wait << shift
+    std.num.min(rules.max_wait, wait)
+}
+
+/// Pure in-memory OtpStore layer.
+pub layer OtpStore.Memory: OtpStore {
+    let challenges: std.sync.Shared<std.sync.Mutex<Vec<OtpChallenge>>> = std.sync.Shared.new_mutex(Vec.new<OtpChallenge>())
+    let rates: std.sync.Shared<std.sync.Mutex<Vec<RateLimitRecord>>> = std.sync.Shared.new_mutex(Vec.new<RateLimitRecord>())
+
+    fn check_and_record_rate(bucket: str, burst: i64, now_s: i64, rules: OtpRules) -> i64 fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rates) { mut xs =>
+            let calm_cutoff = now_s - rules.calm
+            let result_wait: i64 = 0
+            let found = false
+            let next: Vec<RateLimitRecord> = Vec.new<RateLimitRecord>()
+            for r in xs {
+                if r.bucket == bucket {
+                    found = true
+                    if r.free_at > now_s {
+                        result_wait = std.num.max(r.free_at - now_s, 1)
+                        next.push(r.clone())
+                    } else {
+                        let new_times = if r.asked_at <= calm_cutoff { 1 } else { r.times + 1 }
+                        let wait = compute_backoff(new_times, burst, rules)
+                        next.push(RateLimitRecord {
+                            bucket: r.bucket.clone(),
+                            times: new_times,
+                            free_at: now_s + wait,
+                            asked_at: now_s,
+                        })
+                    }
+                } else if r.asked_at > calm_cutoff {
+                    next.push(r.clone())
+                }
+            }
+            if !found {
+                let wait = compute_backoff(1, burst, rules)
+                next.push(RateLimitRecord {
+                    bucket: bucket.clone(),
+                    times: 1,
+                    free_at: now_s + wait,
+                    asked_at: now_s,
+                })
+            }
+            xs = next
+            result_wait
+        }
+    }
+
+    fn put_challenge(challenge: OtpChallenge, replace_ticket_hash: str, now_s: i64, calm_s: i64) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(challenges) { mut xs =>
+            let kept: Vec<OtpChallenge> = Vec.new<OtpChallenge>()
+            for c in xs {
+                let is_replaced = !replace_ticket_hash.is_empty() && auth.core.ct_eq(c.ticket_hash, replace_ticket_hash)
+                if !is_replaced && c.expires_at > now_s && c.tries_left > 0 {
+                    kept.push(c.clone())
+                }
+            }
+            kept.push(challenge.clone())
+            xs = kept
+        }
+        let _ = calm_s
+    }
+
+    fn consume_challenge(ticket_hash: str, code_digest: str, now_s: i64) -> Option<str> fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(challenges) { mut xs =>
+            let matched_email: Option<str> = .None
+            let kept: Vec<OtpChallenge> = Vec.new<OtpChallenge>()
+            for c in xs {
+                if c.expires_at <= now_s || c.tries_left <= 0 {
+                    // drop expired or exhausted
+                } else if auth.core.ct_eq(c.ticket_hash, ticket_hash) {
+                    let next_tries = c.tries_left - 1
+                    if auth.core.ct_eq(c.code_digest, code_digest) {
+                        // Single-use: consume and delete row
+                        matched_email = .Some(c.email.clone())
+                    } else if next_tries > 0 {
+                        // Wrong guess: keep with decremented tries_left
+                        kept.push(OtpChallenge {
+                            ticket_hash: c.ticket_hash.clone(),
+                            email: c.email.clone(),
+                            code_digest: c.code_digest.clone(),
+                            expires_at: c.expires_at,
+                            tries_left: next_tries,
+                        })
+                    }
+                    // When next_tries == 0, ticket is immediately voided (dropped).
+                } else {
+                    kept.push(c.clone())
+                }
+            }
+            xs = kept
+            matched_email
+        }
+    }
+}
+
+/// Pure in-memory AccountStore layer enforcing no-auto-link by email.
+pub layer AccountStore.Memory: AccountStore {
+    let accounts: std.sync.Shared<std.sync.Mutex<Vec<Account>>> = std.sync.Shared.new_mutex(Vec.new<Account>())
+    let links: std.sync.Shared<std.sync.Mutex<Vec<ExternalIdentity>>> = std.sync.Shared.new_mutex(Vec.new<ExternalIdentity>())
+
+    fn find_by_email(email: str) -> Option<Account> fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(accounts) { xs =>
+            let found: Option<Account> = .None
+            for a in xs {
+                if found is .None && a.email == email {
+                    found = .Some(a.clone())
+                }
+            }
+            found
+        }
+    }
+
+    fn create_email_account(user_id: str, email: str, now_s: i64) -> Account fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(accounts) { mut xs =>
+            for a in xs {
+                if a.email == email {
+                    return a.clone()
+                }
+            }
+            let created = Account {
+                user_id: user_id.clone(),
+                email: email.clone(),
+                created_at: now_s,
+            }
+            xs.push(created.clone())
+            created
+        }
+    }
+
+    fn get_by_id(user_id: str) -> Option<Account> fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(accounts) { xs =>
+            let found: Option<Account> = .None
+            for a in xs {
+                if found is .None && a.user_id == user_id {
+                    found = .Some(a.clone())
+                }
+            }
+            found
+        }
+    }
+
+    fn link_external_explicit(user_id: str, provider: str, subject: str) fails { auth.core.AuthError } {
+        let conflict = std.sync.Shared.with_mutex(links) { mut xs =>
+            for l in xs {
+                if l.provider == provider && l.subject == subject {
+                    if l.user_id == user_id {
+                        return false
+                    }
+                    return true
+                }
+            }
+            xs.push(ExternalIdentity {
+                user_id: user_id.clone(),
+                provider: provider.clone(),
+                subject: subject.clone(),
+            })
+            false
+        }
+        if conflict {
+            fail .AccountLinkConflict
+        }
+    }
+
+    fn resolve_external_no_auto_link(provider: str, subject: str, email: str) -> Option<str> fails { auth.core.AuthError } {
+        let linked = std.sync.Shared.with_mutex(links) { xs =>
+            let found: Option<str> = .None
+            for l in xs {
+                if found is .None && l.provider == provider && l.subject == subject {
+                    found = .Some(l.user_id.clone())
+                }
+            }
+            found
+        }
+        if linked is .Some(uid) {
+            return .Some(uid)
+        }
+        // Not linked yet: check if email already belongs to an existing account -> refuse silent auto-link!
+        let norm = normalize_email(email)
+        if norm is .Some(clean_email) {
+            let existing = std.sync.Shared.with_mutex(accounts) { xs =>
+                let exists = false
+                for a in xs {
+                    if a.email == clean_email { exists = true }
+                }
+                exists
+            }
+            if existing {
+                fail .AccountLinkConflict
+            }
+        }
+        .None
+    }
+}
+
+const TICKET_LEN: u64 = 43u64
+
+priv fn format_6_digits(raw: Vec<u8>) -> str {
+    let n_u64 = std.bytes.load_u64_le(raw.view_of(), 0u64) % 1_000_000u64
+    let s = "${n_u64}"
+    let pad = if s.len() < 6u64 { "0".repeat(6u64 - s.len()) } else { "" }
+    "${pad}${s}"
+}
+
+/// Request a 6-digit email OTP bound to a fresh 32-byte requester ticket.
+/// Rate-limits source FIRST (so an attacker cannot burn a victim's email quota),
+/// then rate-limits email.
+pub fn ask(
+    email: str,
+    source: str,
+    before_ticket: str,
+    rules: OtpRules,
+    key: OtpKey,
+) -> std.Redacted<str> needs { OtpStore, MailSender, auth.core.Entropy, auth.core.WallClock } fails { auth.core.AuthError } {
+    let to = normalize_email(email) ?? fail .InvalidInput { code: "invalid_email" }
+    let now = auth.core.WallClock.now_s()
+
+    // 1. Source (IP/client) rate limit first
+    let src_wait = OtpStore.check_and_record_rate(key.mark("from", source), rules.source_burst, now, rules)?
+    if src_wait > 0 {
+        fail .RateLimited { retry_after_s: src_wait }
+    }
+    // 2. Per-email rate limit
+    let email_wait = OtpStore.check_and_record_rate(key.mark("to", to.clone()), rules.email_burst, now, rules)?
+    if email_wait > 0 {
+        fail .RateLimited { retry_after_s: email_wait }
+    }
+
+    let ticket = auth.core.generate_token_32()?
+    let code_bytes = auth.core.Entropy.bytes(8u64)?
+    if code_bytes.len() != 8u64 {
+        fail .Unavailable { code: "entropy_short" }
+    }
+    let code = format_6_digits(code_bytes)
+    let t_hash = auth.core.sha256_hex(ticket.expose().to_owned())
+    let c_digest = key.mark("code", "${t_hash}|${code}")
+    let replace_hash = if before_ticket.is_empty() { "" } else { auth.core.sha256_hex(before_ticket) }
+
+    OtpStore.put_challenge(
+        OtpChallenge {
+            ticket_hash: t_hash,
+            email: to.clone(),
+            code_digest: c_digest,
+            expires_at: now + rules.ttl,
+            tries_left: rules.max_tries,
+        },
+        replace_hash,
+        now,
+        rules.calm,
+    )?
+
+    MailSender.send_otp(OtpLetter {
+        to,
+        code: std.Redacted.new<str>(code),
+        ttl_seconds: rules.ttl,
+    })?
+
+    ticket
+}
+
+/// Verify a 6-digit code against its requester ticket and resolve or create an opaque user_id.
+pub fn prove(
+    ticket: str,
+    code: str,
+    rules: OtpRules,
+    key: OtpKey,
+) -> OtpVerified needs { OtpStore, AccountStore, auth.core.Entropy, auth.core.WallClock } fails { auth.core.AuthError } {
+    let _ = rules
+    let typed = code.replace(" ", "")
+    if ticket.len() != TICKET_LEN || typed.len() != 6u64 ||
+        !std.bytes.of_str(typed).all({ c => c >= '0' && c <= '9' }) {
+        fail .InvalidCredentials
+    }
+    let now = auth.core.WallClock.now_s()
+    let t_hash = auth.core.sha256_hex(ticket)
+    let c_digest = key.mark("code", "${t_hash}|${typed}")
+    let email = OtpStore.consume_challenge(t_hash, c_digest, now)? ?? fail .InvalidCredentials
+
+    if AccountStore.find_by_email(email.clone())? is .Some(existing) {
+        return OtpVerified {
+            user_id: existing.user_id,
+            email: existing.email,
+            is_new_user: false,
+        }
+    }
+    // Mint a random 16-byte opaque user_id (NEVER derived from email)
+    let id_bytes = auth.core.Entropy.bytes(16u64)?
+    if id_bytes.len() != 16u64 {
+        fail .Unavailable { code: "entropy_short" }
+    }
+    let new_user_id = "usr_${std.enc.hex_str(id_bytes.view_of())}"
+    let acct = AccountStore.create_email_account(new_user_id, email, now)?
+    OtpVerified {
+        user_id: acct.user_id,
+        email: acct.email,
+        is_new_user: true,
+    }
+}

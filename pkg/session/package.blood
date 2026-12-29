@@ -1,0 +1,9 @@
+/// auth.session — Opaque hashed sessions, freshness/elevation, and CSRF/transport guards (caps: []).
+Package {
+    name: "auth.session"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core", source: .Path { path: "../core" } }
+    ]
+}

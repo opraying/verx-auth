@@ -1,0 +1,45 @@
+namespace auth.core
+
+/// Fixed-diagnostic, redacted error taxonomy for verx-auth.
+///
+/// Security invariant: error values NEVER carry raw tokens, OTP digits,
+/// encryption keys, or whether a given email address has an account.
+@derive(Eq, Show)
+pub enum AuthError {
+    /// 400: Malformed input (invalid email syntax, bad PKCE verifier, invalid encoding).
+    InvalidInput { code: str }
+    /// 400: Cookie and Authorization header sent simultaneously (ambiguous identity).
+    AmbiguousCredentials
+    /// 401: Missing, expired, revoked, replayed, or invalid credentials/code/ticket.
+    InvalidCredentials
+    /// 403: Action requires a recently authenticated (fresh) session.
+    FreshAuthRequired
+    /// 403: Cross-site mutating request blocked by Fetch Metadata / Origin check.
+    CrossSiteForbidden
+    /// 409: External identity already bound to another account or auto-linking refused.
+    AccountLinkConflict
+    /// 429: Rate limit exceeded; caller should wait retry_after_s seconds.
+    RateLimited { retry_after_s: i64 }
+    /// 500: Invalid server/library configuration (bad site origin, weak key, bad kid).
+    ConfigurationError { code: str }
+    /// 400: AEAD seal/open failure (tampered ciphertext, AAD mismatch, unknown kid).
+    CryptoError { code: str }
+    /// 503: Backing store, mail sender, or entropy provider failed.
+    Unavailable { code: str }
+}
+
+/// Map an AuthError to its canonical HTTP status code.
+pub fn AuthError.http_status(e: AuthError) -> u16 {
+    match e {
+        .InvalidInput { .. } => 400u16
+        .AmbiguousCredentials => 400u16
+        .InvalidCredentials => 401u16
+        .FreshAuthRequired => 403u16
+        .CrossSiteForbidden => 403u16
+        .AccountLinkConflict => 409u16
+        .RateLimited { .. } => 429u16
+        .ConfigurationError { .. } => 500u16
+        .CryptoError { .. } => 400u16
+        .Unavailable { .. } => 503u16
+    }
+}

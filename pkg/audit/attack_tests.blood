@@ -1,0 +1,305 @@
+namespace auth.audit
+
+const TEST_OTP_KEY_HEX: str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+test "attack_otp_replay_after_success" {
+    let rules = auth.otp.OtpRules {}
+    let key = auth.otp.OtpKey.from_hex(TEST_OTP_KEY_HEX)?
+    provide { auth.core.Entropy.Deterministic(1001u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.OtpStore.Memory, auth.otp.AccountStore.Memory, auth.otp.MailBox.Memory } {
+            provide { auth.otp.MailSender.ToMailBox } {
+                let ticket = auth.otp.ask("victim@example.com", "203.0.113.1", "", rules, key)?
+                let code = auth.otp.MailBox.last_code("victim@example.com") ?? ""
+                let ok = auth.otp.prove(ticket.expose().to_owned(), code.clone(), rules, key)?
+                assert(ok.email == "victim@example.com")
+
+                // Replaying the exact same ticket + code MUST fail 401
+                let replay = try auth.otp.prove(ticket.expose().to_owned(), code, rules, key)
+                assert(replay is .Err(.InvalidCredentials))
+            }
+        }
+    }
+}
+
+test "attack_otp_wrong_code_exhaustion_voids_ticket" {
+    let rules = auth.otp.OtpRules {}
+    let key = auth.otp.OtpKey.from_hex(TEST_OTP_KEY_HEX)?
+    provide { auth.core.Entropy.Deterministic(1002u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.OtpStore.Memory, auth.otp.AccountStore.Memory, auth.otp.MailBox.Memory } {
+            provide { auth.otp.MailSender.ToMailBox } {
+                let ticket = auth.otp.ask("alice@example.com", "203.0.113.2", "", rules, key)?
+                let real_code = auth.otp.MailBox.last_code("alice@example.com") ?? ""
+                let wrong = if real_code == "000000" { "111111" } else { "000000" }
+
+                // 5 wrong attempts exhaust max_tries == 5 and void the ticket
+                let i: i64 = 0
+                while i < 5 {
+                    let r = try auth.otp.prove(ticket.expose().to_owned(), wrong.clone(), rules, key)
+                    assert(r is .Err(.InvalidCredentials))
+                    i = i + 1
+                }
+                // Even the RIGHT code must now fail because ticket was voided on the 5th try
+                let after = try auth.otp.prove(ticket.expose().to_owned(), real_code, rules, key)
+                assert(after is .Err(.InvalidCredentials))
+            }
+        }
+    }
+}
+
+test "attack_otp_ticket_stealing_and_replacement" {
+    let rules = auth.otp.OtpRules {}
+    let key = auth.otp.OtpKey.from_hex(TEST_OTP_KEY_HEX)?
+    provide { auth.core.Entropy.Deterministic(1003u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.OtpStore.Memory, auth.otp.AccountStore.Memory, auth.otp.MailBox.Memory } {
+            provide { auth.otp.MailSender.ToMailBox } {
+                let t_a = auth.otp.ask("alice@example.com", "203.0.113.3", "", rules, key)?
+                let code_a = auth.otp.MailBox.last_code("alice@example.com") ?? ""
+                let t_b = auth.otp.ask("bob@example.com", "203.0.113.4", "", rules, key)?
+                let code_b = auth.otp.MailBox.last_code("bob@example.com") ?? ""
+
+                // Code A cannot redeem Ticket B, and Code B cannot redeem Ticket A
+                assert((try auth.otp.prove(t_b.expose().to_owned(), code_a.clone(), rules, key)) is .Err(.InvalidCredentials))
+                assert((try auth.otp.prove(t_a.expose().to_owned(), code_b.clone(), rules, key)) is .Err(.InvalidCredentials))
+
+                // Requesting a new ticket with before_ticket invalidates the prior ticket immediately
+                let t_a2 = auth.otp.ask("alice@example.com", "203.0.113.3", t_a.expose().to_owned(), rules, key)?
+                assert((try auth.otp.prove(t_a.expose().to_owned(), code_a, rules, key)) is .Err(.InvalidCredentials))
+                let code_a2 = auth.otp.MailBox.last_code("alice@example.com") ?? ""
+                let v = auth.otp.prove(t_a2.expose().to_owned(), code_a2, rules, key)?
+                assert(v.email == "alice@example.com")
+            }
+        }
+    }
+}
+
+test "attack_otp_email_rate_limit_exponential_backoff_and_calm_reset" {
+    let rules = auth.otp.OtpRules {}
+    let key = auth.otp.OtpKey.from_hex(TEST_OTP_KEY_HEX)?
+    provide { auth.core.Entropy.Deterministic(1004u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.OtpStore.Memory, auth.otp.AccountStore.Memory, auth.otp.MailBox.Memory } {
+            provide { auth.otp.MailSender.ToMailBox } {
+                // 3 sends allowed immediately (email_burst == 3); 3rd sets free_at = now + 60s
+                let _ = auth.otp.ask("rate@example.com", "198.51.100.1", "", rules, key)?
+                let _ = auth.otp.ask("rate@example.com", "198.51.100.2", "", rules, key)?
+                let _ = auth.otp.ask("rate@example.com", "198.51.100.3", "", rules, key)?
+
+                // 4th immediate send blocked with retry_after_s == 60
+                let b1 = try auth.otp.ask("rate@example.com", "198.51.100.4", "", rules, key)
+                assert(b1 is .Err(.RateLimited { retry_after_s: 60 }))
+
+                // Advance 60s -> 4th send succeeds, next backoff doubles to 120s
+                auth.core.TestClock.advance(60)
+                let _ = auth.otp.ask("rate@example.com", "198.51.100.5", "", rules, key)?
+                let b2 = try auth.otp.ask("rate@example.com", "198.51.100.6", "", rules, key)
+                assert(b2 is .Err(.RateLimited { retry_after_s: 120 }))
+
+                // Advance 120s -> 5th send succeeds, next backoff doubles to 240s
+                auth.core.TestClock.advance(120)
+                let _ = auth.otp.ask("rate@example.com", "198.51.100.7", "", rules, key)?
+                let b3 = try auth.otp.ask("rate@example.com", "198.51.100.8", "", rules, key)
+                assert(b3 is .Err(.RateLimited { retry_after_s: 240 }))
+
+                // Advance past calm window (86,400s) -> counter resets cleanly
+                auth.core.TestClock.advance(86_400)
+                let _ = auth.otp.ask("rate@example.com", "198.51.100.9", "", rules, key)?
+                let _ = auth.otp.ask("rate@example.com", "198.51.100.10", "", rules, key)?
+            }
+        }
+    }
+}
+
+test "attack_otp_source_cap_and_source_before_email_isolation" {
+    let rules = auth.otp.OtpRules {}
+    let key = auth.otp.OtpKey.from_hex(TEST_OTP_KEY_HEX)?
+    provide { auth.core.Entropy.Deterministic(1005u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.OtpStore.Memory, auth.otp.AccountStore.Memory, auth.otp.MailBox.Memory } {
+            provide { auth.otp.MailSender.ToMailBox } {
+                // One source sends 20 requests to 20 distinct addresses (source_burst == 20)
+                let i: i64 = 0
+                while i < 20 {
+                    let _ = auth.otp.ask("u${i}@example.com", "192.0.2.99", "", rules, key)?
+                    i = i + 1
+                }
+                // 21st from the same source targeting victim@example.com is blocked at source level
+                let blocked = try auth.otp.ask("victim@example.com", "192.0.2.99", "", rules, key)
+                assert(blocked is .Err(.RateLimited { .. }))
+
+                // Crucial invariant: victim@example.com's own email burst was NOT consumed by the blocked source!
+                let _ = auth.otp.ask("victim@example.com", "198.51.100.50", "", rules, key)?
+                let _ = auth.otp.ask("victim@example.com", "198.51.100.51", "", rules, key)?
+                let _ = auth.otp.ask("victim@example.com", "198.51.100.52", "", rules, key)?
+            }
+        }
+    }
+}
+
+test "attack_otp_expiry_after_ttl" {
+    let rules = auth.otp.OtpRules {}
+    let key = auth.otp.OtpKey.from_hex(TEST_OTP_KEY_HEX)?
+    provide { auth.core.Entropy.Deterministic(1006u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.OtpStore.Memory, auth.otp.AccountStore.Memory, auth.otp.MailBox.Memory } {
+            provide { auth.otp.MailSender.ToMailBox } {
+                let ticket = auth.otp.ask("ttl@example.com", "203.0.113.10", "", rules, key)?
+                let code = auth.otp.MailBox.last_code("ttl@example.com") ?? ""
+                auth.core.TestClock.advance(rules.ttl)
+                assert((try auth.otp.prove(ticket.expose().to_owned(), code, rules, key)) is .Err(.InvalidCredentials))
+            }
+        }
+    }
+}
+
+test "attack_session_fixation_and_db_hash_leak" {
+    let rules = auth.session.SessionRules {}
+    provide { auth.core.Entropy.Deterministic(2001u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.session.SessionStore.Memory } {
+            // Attacker plants pre-login session token
+            let pre_tok = auth.session.start("anon", "PreBrowser", "", rules)?
+            let pre_raw = pre_tok.expose().to_owned()
+            assert((auth.session.who(pre_raw.clone(), rules)?) is .Some(_))
+
+            // Victim signs in: start() rotates token and invalidates pre_raw
+            let real_tok = auth.session.start("usr_victim", "PreBrowser", pre_raw.clone(), rules)?
+            let real_raw = real_tok.expose().to_owned()
+            assert(real_raw != pre_raw)
+            assert((auth.session.who(pre_raw, rules)?) is .None)
+            assert((auth.session.who(real_raw.clone(), rules)?) is .Some(_))
+
+            // DB leak: attacker steals SHA-256 hash stored in DB and tries to present it as a token
+            let leaked_hash = auth.session.token_hash(real_raw)
+            assert(leaked_hash.len() == 64u64)
+            assert((auth.session.who(leaked_hash, rules)?) is .None)
+        }
+    }
+}
+
+test "attack_session_idle_vs_absolute_longest_expiry" {
+    let rules = auth.session.SessionRules {}
+    provide { auth.core.Entropy.Deterministic(2002u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.session.SessionStore.Memory } {
+            // Session A: idle expiry after 7 days (604,800s)
+            let t_idle = auth.session.start("usr_idle", "Mac", "", rules)?
+            auth.core.TestClock.advance(rules.idle)
+            assert((auth.session.who(t_idle.expose().to_owned(), rules)?) is .None)
+
+            // Session B: kept active every 5 days, still expires at 30 days (longest == 2,592,000s)
+            let t_long = auth.session.start("usr_long", "iPad", "", rules)?
+            let raw_long = t_long.expose().to_owned()
+            let step: i64 = 0
+            while step < 5 {
+                auth.core.TestClock.advance(432_000) // 5 days
+                assert((auth.session.who(raw_long.clone(), rules)?) is .Some(_))
+                step = step + 1
+            }
+            // Total elapsed = 25 days; advance 5 more days -> hits 30d absolute ceiling
+            auth.core.TestClock.advance(432_000)
+            assert((auth.session.who(raw_long, rules)?) is .None)
+        }
+    }
+}
+
+test "attack_session_end_all_revocation_isolation" {
+    let rules = auth.session.SessionRules {}
+    provide { auth.core.Entropy.Deterministic(2003u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.session.SessionStore.Memory } {
+            let a1 = auth.session.start("usr_a", "Mac", "", rules)?
+            let a2 = auth.session.start("usr_a", "iPhone", "", rules)?
+            let b1 = auth.session.start("usr_b", "Linux", "", rules)?
+
+            assert(auth.session.SessionStore.count_for_user("usr_a")? == 2u64)
+            assert(auth.session.SessionStore.count_for_user("usr_b")? == 1u64)
+
+            // Revoking all of usr_a kills both devices, leaves usr_b intact
+            auth.session.end_all("usr_a")?
+            assert((auth.session.who(a1.expose().to_owned(), rules)?) is .None)
+            assert((auth.session.who(a2.expose().to_owned(), rules)?) is .None)
+            assert((auth.session.who(b1.expose().to_owned(), rules)?) is .Some(_))
+
+            // Single-device logout for usr_b
+            auth.session.end(b1.expose().to_owned())?
+            assert((auth.session.who(b1.expose().to_owned(), rules)?) is .None)
+        }
+    }
+}
+
+test "attack_csrf_and_ambiguous_credentials_matrix" {
+    let site = auth.core.Site.of("https://app.verx.dev")?
+    let rules = auth.session.SessionRules {}
+    provide { auth.core.Entropy.Deterministic(2004u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.session.SessionStore.Memory } {
+            let tok = auth.session.start("usr_c", "Browser", "", rules)?
+            let raw = tok.expose().to_owned()
+
+            // 1. Cookie + Bearer simultaneously -> 400
+            let r1 = try auth.session.authenticate_request("POST", .Some(raw.clone()), .Some("Bearer ${raw}"), .Some("https://app.verx.dev"), .Some("same-origin"), site, rules)
+            assert(r1 is .Err(.AmbiguousCredentials))
+
+            // 2. Cookie POST with missing Origin AND missing Sec-Fetch-Site -> 403
+            let r2 = try auth.session.authenticate_request("POST", .Some(raw.clone()), .None, .None, .None, site, rules)
+            assert(r2 is .Err(.CrossSiteForbidden))
+
+            // 3. Cookie DELETE with cross-site Sec-Fetch-Site -> 403
+            let r3 = try auth.session.authenticate_request("DELETE", .Some(raw.clone()), .None, .Some("https://app.verx.dev"), .Some("cross-site"), site, rules)
+            assert(r3 is .Err(.CrossSiteForbidden))
+
+            // 4. Cookie PATCH with spoofed Origin -> 403
+            let r4 = try auth.session.authenticate_request("PATCH", .Some(raw.clone()), .None, .Some("https://app.verx.dev.evil.com"), .Some("same-origin"), site, rules)
+            assert(r4 is .Err(.CrossSiteForbidden))
+
+            // 5. Safe GET with cookie and no Origin -> allowed
+            let r5 = auth.session.authenticate_request("GET", .Some(raw.clone()), .None, .None, .None, site, rules)?
+            assert(r5.session is .Some(_))
+        }
+    }
+}
+
+test "attack_keyring_tampered_aad_kid_and_ciphertext" {
+    let k1 = auth.core.parse_key_hex("1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30")?
+    let k2 = auth.core.parse_key_hex("302f2e2d2c2b2a292827262524232221201f1e1d1c1b1a191817161514131211")?
+    provide { auth.core.Entropy.Deterministic(3001u64) } {
+        let ring = auth.core.SecretKeyRing.new("v1-key", k1)?.rotate("v2-key", k2)?
+        let env = ring.seal_str("top-secret-refresh-token", "tenant:1|user:42")?
+
+        // Tampered AAD fails
+        assert((try ring.open_str(env.clone(), "tenant:2|user:42")) is .Err(.CryptoError { .. }))
+
+        // Swapping kid in envelope header fails (kid is bound into AAD + wrong key)
+        let swapped = env.replace("v1.v2-key.", "v1.v1-key.")
+        assert((try ring.open_str(swapped, "tenant:1|user:42")) is .Err(.CryptoError { .. }))
+
+        // Unknown kid fails
+        let unknown = env.replace("v1.v2-key.", "v1.k99.")
+        assert((try ring.open_str(unknown, "tenant:1|user:42")) is .Err(.CryptoError { .. }))
+
+        // Tampered last character of ciphertext fails
+        let last_ch = env[env.len() - 1u64..env.len()].clone()
+        let flipped = if last_ch == "A" { "B" } else { "A" }
+        let tampered = "${env[0..env.len() - 1u64]}${flipped}"
+        assert((try ring.open_str(tampered, "tenant:1|user:42")) is .Err(.CryptoError { .. }))
+    }
+}
+
+test "attack_open_redirect_vectors_and_error_redaction" {
+    let vectors: [str; 8] = [
+        "//evil.com",
+        "//evil.com/path",
+        "/\\evil.com",
+        "https://evil.com/login",
+        "http://localhost:8080/x",
+        "javascript:alert(1)",
+        "/ok\r\nLocation: https://evil.com",
+        "/tab\t/evil",
+    ]
+    for v in vectors {
+        assert(!auth.core.is_safe_return_to(v))
+        assert(auth.core.sanitize_return_to(v, "/home") == "/home")
+    }
+    assert(auth.core.sanitize_return_to("/settings/security?step=2", "/home") == "/settings/security?step=2")
+
+    // Verify AuthError status mapping and that error diagnostics are fixed/redacted
+    assert(auth.core.AuthError.AmbiguousCredentials.http_status() == 400u16)
+    assert(auth.core.AuthError.InvalidCredentials.http_status() == 401u16)
+    assert(auth.core.AuthError.FreshAuthRequired.http_status() == 403u16)
+    assert(auth.core.AuthError.CrossSiteForbidden.http_status() == 403u16)
+    assert(auth.core.AuthError.AccountLinkConflict.http_status() == 409u16)
+    assert(auth.core.AuthError.RateLimited { retry_after_s: 60 }.http_status() == 429u16)
+}

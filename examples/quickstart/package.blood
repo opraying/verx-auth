@@ -1,0 +1,12 @@
+/// example.quickstart — End-to-end Email OTP + Session + KeyRing + verx-sync handoff demo.
+Package {
+    name: "example.quickstart"
+    version: "0.1.0"
+    entry: "main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "auth.core", source: .Path { path: "../../pkg/core" } }
+        Dep { name: "auth.session", source: .Path { path: "../../pkg/session" } }
+        Dep { name: "auth.otp", source: .Path { path: "../../pkg/otp" } }
+    ]
+}
