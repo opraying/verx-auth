@@ -395,6 +395,16 @@ pub struct OAuthServerConfig {
 // Persistence Service Interface (caps: [])
 // ============================================================================
 
+/// Summary of an OAuth client authorized by a user (consent + active tokens).
+@derive(Eq, Show)
+pub struct UserOAuthGrant {
+    pub client_id: str
+    pub client_name: str
+    pub scopes: Vec<str>
+    pub granted_at: i64
+    pub active_tokens: u64
+}
+
 pub shareable service OAuthStore {
     // Clients
     fn put_client(client: OAuthClient) fails { OAuthError }
@@ -432,6 +442,8 @@ pub shareable service OAuthStore {
     fn revoke_family(family_id: str, now: i64) fails { OAuthError }
     /// Delete expired authorization codes, device codes, and tokens where expires_at <= now_s.
     /// Returns total number of deleted records across all three collections.
+    fn list_user_grants(user_id: str, now_s: i64) -> Vec<UserOAuthGrant> fails { OAuthError }
+    fn revoke_user_grant(user_id: str, client_id: str, now_s: i64) -> u64 fails { OAuthError }
     fn prune_expired(now_s: i64) -> u64 fails { OAuthError }
 }
 
@@ -687,6 +699,95 @@ pub layer OAuthStore.Memory: OAuthStore {
                 }
                 i = i + 1u64
             }
+        }
+    }
+
+    fn list_user_grants(user_id: str, now_s: i64) -> Vec<UserOAuthGrant> fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { s =>
+            let out: Vec<UserOAuthGrant> = Vec.new<UserOAuthGrant>()
+            let seen: Vec<str> = Vec.new<str>()
+            for c in s.consents {
+                if c.user_id != user_id { continue }
+                seen.push(c.client_id.clone())
+                let cname = c.client_id.clone()
+                for cl in s.clients {
+                    if cl.client_id == c.client_id {
+                        cname = cl.name.clone()
+                        break
+                    }
+                }
+                let active: u64 = 0u64
+                for t in s.tokens {
+                    if t.user_id == user_id && t.client_id == c.client_id && t.revoked_at is .None && t.rotated_at is .None && t.expires_at > now_s {
+                        active = active + 1u64
+                    }
+                }
+                out.push(UserOAuthGrant {
+                    client_id: c.client_id.clone(),
+                    client_name: cname,
+                    scopes: c.scopes.clone(),
+                    granted_at: c.granted_at,
+                    active_tokens: active,
+                })
+            }
+            for t in s.tokens {
+                if t.user_id != user_id || t.revoked_at is .Some(_) || t.rotated_at is .Some(_) || t.expires_at <= now_s {
+                    continue
+                }
+                if contains_str(seen.clone(), t.client_id.clone()) { continue }
+                seen.push(t.client_id.clone())
+                let cname = t.client_id.clone()
+                for cl in s.clients {
+                    if cl.client_id == t.client_id {
+                        cname = cl.name.clone()
+                        break
+                    }
+                }
+                let active: u64 = 0u64
+                let earliest: i64 = t.issued_at
+                let scopes: Vec<str> = Vec.new<str>()
+                for t2 in s.tokens {
+                    if t2.user_id == user_id && t2.client_id == t.client_id && t2.revoked_at is .None && t2.rotated_at is .None && t2.expires_at > now_s {
+                        active = active + 1u64
+                        if t2.issued_at < earliest { earliest = t2.issued_at }
+                        for sc in t2.scopes {
+                            if !contains_str(scopes.clone(), sc.clone()) {
+                                scopes.push(sc.clone())
+                            }
+                        }
+                    }
+                }
+                out.push(UserOAuthGrant {
+                    client_id: t.client_id.clone(),
+                    client_name: cname,
+                    scopes,
+                    granted_at: earliest,
+                    active_tokens: active,
+                })
+            }
+            out
+        }
+    }
+
+    fn revoke_user_grant(user_id: str, client_id: str, now_s: i64) -> u64 fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let kept: Vec<OAuthConsentRecord> = Vec.new<OAuthConsentRecord>()
+            for c in s.consents {
+                if !(c.user_id == user_id && c.client_id == client_id) {
+                    kept.push(c.clone())
+                }
+            }
+            s.consents = kept
+            let revoked: u64 = 0u64
+            let i: u64 = 0u64
+            while i < s.tokens.len() {
+                if s.tokens[i].user_id == user_id && s.tokens[i].client_id == client_id && s.tokens[i].revoked_at is .None {
+                    s.tokens[i].revoked_at = .Some(now_s)
+                    revoked = revoked + 1u64
+                }
+                i = i + 1u64
+            }
+            revoked
         }
     }
 
@@ -1782,4 +1883,21 @@ pub fn prune_expired_records() -> u64 needs {
     auth.core.WallClock,
 } fails { OAuthError } {
     OAuthStore.prune_expired(auth.core.WallClock.now_s())?
+}
+
+/// List all OAuth clients authorized by the given user (consents and active tokens).
+pub fn list_user_grants(user_id: str) -> Vec<UserOAuthGrant> needs {
+    OAuthStore,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    OAuthStore.list_user_grants(user_id, auth.core.WallClock.now_s())?
+}
+
+/// Revoke a user's OAuth grant for client_id: atomically deletes consent and revokes all active access/refresh tokens.
+pub fn revoke_user_grant(user_id: str, client_id: str) -> u64 needs {
+    OAuthStore,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    if client_id.trim().is_empty() { fail .InvalidRequest { detail: "missing_client_id" } }
+    OAuthStore.revoke_user_grant(user_id, client_id, auth.core.WallClock.now_s())?
 }

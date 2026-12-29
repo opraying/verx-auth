@@ -671,3 +671,136 @@ test "oauth_bearer_middleware_rfc6750" {
         }
     }
 }
+
+priv fn delete_wire(path: str, headers_extra: str) -> http.Request fails { http.Rejected } {
+    let raw = "DELETE ${path} HTTP/1.1\r\nHost: app.example.com\r\n${headers_extra}\r\n"
+    build_wire_request(raw)?
+}
+
+test "oauth_grants_list_csrf_and_revoke_invalidates_tokens" {
+    let b = http.RouterBuilder.new()
+    register_all_routes(mut b)?
+    let router = b.compile()?
+    assert(router.len() >= 30u64)
+
+    provide {
+        auth.core.TestClock.Memory(1_700_000_000),
+        auth.core.Entropy.Deterministic(8101u64),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.session.SessionStore.Memory,
+            auth.otp.AccountStore.Memory,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let base = test_cfg()?
+            let seed = std.crypto.sha256(std.bytes.of_str("grants-http-idp-seed").view_of())
+            let key = auth.oauth_server.IdpSigningKey.from_seed("kid_grants", seed)?
+            let ocfg = auth.oauth_server.OAuthServerConfig {
+                issuer: "https://app.example.com",
+                key_ring: auth.oauth_server.IdpKeyRing.new(key),
+            }
+            let cfg = AuthApiConfig {
+                site: base.site,
+                otp_key: base.otp_key,
+                key_ring: base.key_ring,
+                rp_id: base.rp_id,
+                origin: base.origin,
+                oauth_server: .Some(ocfg.clone()),
+            }
+
+            let acct = auth.otp.AccountStore.create_email_account("usr_grant_1", "grants@studio.dev", 1_700_000_000)?
+            let raw_sess = auth.session.start(acct.user_id.clone(), "console", "", cfg.session_rules.clone())?
+            let sess_tok = raw_sess.expose().to_owned()
+
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                org_id: "org_studio",
+                name: "Verx CLI Grants Test",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/callback"],
+                allow_loopback_redirect: true,
+                allowed_grants: ["authorization_code", "refresh_token"],
+                allowed_scopes: ["openid", "email", "offline_access", "orgs:read"],
+                first_party: false,
+            })?
+            let cid = cli.client.client_id.clone()
+
+            // Issue auth code + consent + vxat_/vxrt_
+            let verifier = "grants_pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz"
+            let challenge = auth.core.code_challenge_s256(verifier.clone())?
+            let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cid.clone(),
+                redirect_uri: "http://127.0.0.1:44444/callback",
+                response_type: "code",
+                scope: "openid email offline_access orgs:read",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+            }, acct.user_id.clone(), ocfg.clone())?
+            let vreq = match dec { .Approved(r) => r, .NeedsConsent(r) => r }
+            let granted = auth.oauth_server.approve_authorization(vreq, acct.user_id.clone(), acct.email.clone(), 1_700_000_000, false, ocfg.clone())?
+            let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cid.clone(),
+                code: granted.code,
+                redirect_uri: "http://127.0.0.1:44444/callback",
+                code_verifier: verifier,
+            }, ocfg.clone())?
+            let at = tok.access_token
+            let rt = tok.refresh_token ?? ""
+            assert(at.starts_with("vxat_") && rt.starts_with("vxrt_"))
+
+            // 1. Unauthenticated GET /oauth/grants -> 401
+            let r_unauth = get_wire("/oauth/grants", "")?
+            let resp_unauth = handle_oauth_http_request(cfg.clone(), mut r_unauth)
+            assert(resp_unauth.status == 401u16)
+
+            // 2. Authenticated GET /oauth/grants -> 200 with client_id, client_name, active_tokens:2
+            let r_list = get_wire("/oauth/grants", "Cookie: __Host-session=${sess_tok}\r\n")?
+            let resp_list = handle_oauth_http_request(cfg.clone(), mut r_list)
+            assert(resp_list.status == 200u16)
+            let list_body = std.text.from_utf8_lossy(resp_list.body.as_bytes())
+            assert(list_body.contains(cid.clone()))
+            assert(list_body.contains("Verx CLI Grants Test"))
+            assert(list_body.contains("\"active_tokens\":2"))
+
+            // 3. Cross-site DELETE /oauth/grants/{clientId} -> 403 CSRF
+            let r_csrf = delete_wire("/oauth/grants/${cid}", "Cookie: __Host-session=${sess_tok}\r\nOrigin: https://evil.example\r\n")?
+            let resp_csrf = handle_oauth_http_request(cfg.clone(), mut r_csrf)
+            assert(resp_csrf.status == 403u16)
+
+            // 4. Same-origin DELETE /oauth/grants/{clientId} -> 200, revokes both vxat_ and vxrt_
+            let r_del = delete_wire("/oauth/grants/${cid}", "Cookie: __Host-session=${sess_tok}\r\nOrigin: https://app.example.com\r\n")?
+            let resp_del = handle_oauth_http_request(cfg.clone(), mut r_del)
+            assert(resp_del.status == 200u16)
+            let del_body = std.text.from_utf8_lossy(resp_del.body.as_bytes())
+            assert(del_body.contains("\"ok\":true"))
+            assert(del_body.contains("\"revoked_tokens\":2"))
+
+            // 5. Previously issued vxat_ and vxrt_ are immediately invalid
+            let i_at = auth.oauth_server.introspect_token(at.clone())?
+            assert(!i_at.active)
+            let i_rt = auth.oauth_server.introspect_token(rt.clone())?
+            assert(!i_rt.active)
+
+            let r_bearer = get_wire("/api/v1/orgs", "Authorization: Bearer ${at}\r\n")?
+            match authenticate_oauth_bearer(r_bearer, .Some("orgs:read")) {
+                .Ok(_) => assert(false)
+                .Err(resp) => assert(resp.status == 401u16)
+            }
+
+            let refresh_res: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.refresh_access_token(
+                cid.clone(),
+                .None,
+                rt,
+                .None,
+                ocfg,
+            )
+            assert(refresh_res.is_err())
+
+            // 6. GET /oauth/grants is now empty
+            let r_list2 = get_wire("/oauth/grants", "Cookie: __Host-session=${sess_tok}\r\n")?
+            let resp_list2 = handle_oauth_http_request(cfg, mut r_list2)
+            assert(resp_list2.status == 200u16)
+            assert(std.text.from_utf8_lossy(resp_list2.body.as_bytes()) == "{\"grants\":[]}")
+        }
+    }
+}
