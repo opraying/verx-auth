@@ -1,0 +1,16 @@
+/// auth.audit — Security & attack regression test suite for verx-auth (caps: []).
+Package {
+    name: "auth.audit"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core", source: .Workspace }
+        Dep { name: "auth.session", source: .Workspace }
+        Dep { name: "auth.otp", source: .Workspace }
+        Dep { name: "auth.totp", source: .Workspace }
+        Dep { name: "auth.passkey", source: .Workspace }
+        Dep { name: "auth.oidc", source: .Workspace }
+        Dep { name: "auth.client", source: .Workspace }
+        Dep { name: "auth.projection", source: .Workspace }
+    ]
+}

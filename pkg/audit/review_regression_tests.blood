@@ -1,0 +1,402 @@
+namespace auth.audit
+
+priv fn rev_make_ed25519_keypair(seed_byte: u8) -> ([u8; 32], [u8; 32]) {
+    let seed: [u8; 32] = [seed_byte; 32]
+    let pk: [u8; 32] = std.crypto.ed25519_public(seed)
+    (seed, pk)
+}
+
+priv fn rev_make_auth_data(rp_id: str, flags: u8, sign_count: u32) -> Vec<u8> {
+    let rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str(rp_id).view_of())
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in rp_hash { out.push(b) }
+    out.push(flags)
+    out.push(((sign_count >> 24u32) & 0xFFu32).to_u8())
+    out.push(((sign_count >> 16u32) & 0xFFu32).to_u8())
+    out.push(((sign_count >> 8u32) & 0xFFu32).to_u8())
+    out.push((sign_count & 0xFFu32).to_u8())
+    out
+}
+
+priv fn rev_sign_webauthn(seed: [u8; 32], auth_data: [u8], client_data: [u8]) -> [u8; 64] {
+    let cd_hash: [u8; 32] = std.crypto.sha256(client_data)
+    let msg: Vec<u8> = Vec.new<u8>()
+    for b in auth_data { msg.push(b) }
+    for b in cd_hash { msg.push(b) }
+    std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+}
+
+priv fn rev_make_hs256_jwt(header_json: str, payload_json: str, secret: [u8]) -> str {
+    let h = auth.core.b64url_encode(std.bytes.of_str(header_json).view_of())
+    let p = auth.core.b64url_encode(std.bytes.of_str(payload_json).view_of())
+    let input = "${h}.${p}"
+    let mac: [u8; 32] = std.crypto.hmac_sha256(secret, std.bytes.of_str(input).view_of())
+    let s = auth.core.b64url_encode(mac[..])
+    "${input}.${s}"
+}
+
+test "review_passkey_sign_count_matrix" {
+    let rules = auth.passkey.PasskeyRules {
+        rp_id: "app.example.com",
+        expected_origin: "https://app.example.com",
+        require_uv: false,
+    }
+    let (seed, pk) = rev_make_ed25519_keypair(0x51u8)
+
+    provide { auth.core.Entropy.Deterministic(11u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.passkey.PasskeyStore.Memory, auth.passkey.SignatureVerifier.Default } {
+            provide { auth.core.NonceStore.Memory } {
+                // Insert a synced passkey (sign_count = 0, e.g. iCloud Keychain)
+                auth.passkey.PasskeyStore.insert(auth.passkey.PasskeyRecord {
+                    credential_id: "cred-synced",
+                    user_id: "usr_synced",
+                    rp_id: "app.example.com",
+                    public_key: .Ed25519 { x: pk },
+                    sign_count: 0u32,
+                    backup_eligible: true,
+                    backup_state: true,
+                    created_at: 1_700_000_000,
+                })?
+
+                // 1) 0 -> 0 MUST BE ACCEPTED (iCloud Keychain / synced passkeys)
+                let ch1 = auth.passkey.begin_authentication(rules)?
+                let cd1 = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"${ch1.expose()}\",\"origin\":\"https://app.example.com\"}")
+                let ad1 = rev_make_auth_data("app.example.com", 0x01u8, 0u32)
+                let sig1 = rev_sign_webauthn(seed, ad1.view_of(), cd1.view_of())
+                let v1 = auth.passkey.finish_authentication("cred-synced", cd1.view_of(), ad1.view_of(), sig1[..], rules)?
+                assert(v1.user_id == "usr_synced")
+                assert(v1.sign_count == 0u32)
+
+                // 2) 0 -> 1 MUST BE ACCEPTED and update stored sign_count to 1
+                let ch2 = auth.passkey.begin_authentication(rules)?
+                let cd2 = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"${ch2.expose()}\",\"origin\":\"https://app.example.com\"}")
+                let ad2 = rev_make_auth_data("app.example.com", 0x01u8, 1u32)
+                let sig2 = rev_sign_webauthn(seed, ad2.view_of(), cd2.view_of())
+                let v2 = auth.passkey.finish_authentication("cred-synced", cd2.view_of(), ad2.view_of(), sig2[..], rules)?
+                assert(v2.sign_count == 1u32)
+
+                // Insert hardware key at sign_count = 5
+                auth.passkey.PasskeyStore.insert(auth.passkey.PasskeyRecord {
+                    credential_id: "cred-hw",
+                    user_id: "usr_hw",
+                    rp_id: "app.example.com",
+                    public_key: .Ed25519 { x: pk },
+                    sign_count: 5u32,
+                    backup_eligible: false,
+                    backup_state: false,
+                    created_at: 1_700_000_000,
+                })?
+
+                // 3) 5 -> 5 MUST FAIL clone_suspected
+                let ch3 = auth.passkey.begin_authentication(rules)?
+                let cd3 = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"${ch3.expose()}\",\"origin\":\"https://app.example.com\"}")
+                let ad3 = rev_make_auth_data("app.example.com", 0x01u8, 5u32)
+                let sig3 = rev_sign_webauthn(seed, ad3.view_of(), cd3.view_of())
+                let r3 = false
+                let _ = auth.passkey.finish_authentication("cred-hw", cd3.view_of(), ad3.view_of(), sig3[..], rules) catch {
+                    e => {
+                        if e == (.CryptoError { code: "clone_suspected" }) { r3 = true }
+                        auth.passkey.VerifiedAssertion { user_id: "", credential_id: "", sign_count: 0u32, user_verified: false }
+                    }
+                }
+                assert(r3)
+
+                // 4) 5 -> 4 MUST FAIL clone_suspected
+                let ch4 = auth.passkey.begin_authentication(rules)?
+                let cd4 = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"${ch4.expose()}\",\"origin\":\"https://app.example.com\"}")
+                let ad4 = rev_make_auth_data("app.example.com", 0x01u8, 4u32)
+                let sig4 = rev_sign_webauthn(seed, ad4.view_of(), cd4.view_of())
+                let r4 = false
+                let _ = auth.passkey.finish_authentication("cred-hw", cd4.view_of(), ad4.view_of(), sig4[..], rules) catch {
+                    e => {
+                        if e == (.CryptoError { code: "clone_suspected" }) { r4 = true }
+                        auth.passkey.VerifiedAssertion { user_id: "", credential_id: "", sign_count: 0u32, user_verified: false }
+                    }
+                }
+                assert(r4)
+
+                // 5) 5 -> 0 MUST FAIL clone_suspected
+                let ch5 = auth.passkey.begin_authentication(rules)?
+                let cd5 = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"${ch5.expose()}\",\"origin\":\"https://app.example.com\"}")
+                let ad5 = rev_make_auth_data("app.example.com", 0x01u8, 0u32)
+                let sig5 = rev_sign_webauthn(seed, ad5.view_of(), cd5.view_of())
+                let r5 = false
+                let _ = auth.passkey.finish_authentication("cred-hw", cd5.view_of(), ad5.view_of(), sig5[..], rules) catch {
+                    e => {
+                        if e == (.CryptoError { code: "clone_suspected" }) { r5 = true }
+                        auth.passkey.VerifiedAssertion { user_id: "", credential_id: "", sign_count: 0u32, user_verified: false }
+                    }
+                }
+                assert(r5)
+            }
+        }
+    }
+}
+
+test "review_passkey_cbor_and_authdata_edge_cases" {
+    let (_, pk) = rev_make_ed25519_keypair(0x52u8)
+    let valid_cbor = auth.passkey.encode_cose_public_key(.Ed25519 { x: pk })
+
+    // Trailing garbage byte rejected
+    let with_trailing = valid_cbor.clone()
+    with_trailing.push(0x00u8)
+    let trailing_err = false
+    let _ = auth.passkey.parse_cose_public_key(with_trailing.view_of()) catch {
+        e => {
+            if e == (.InvalidInput { code: "cose_trailing_bytes" }) { trailing_err = true }
+            .Ed25519 { x: [0u8; 32] }
+        }
+    }
+    assert(trailing_err)
+
+    // Indefinite-length CBOR map (0xBF) rejected cleanly without panic
+    let indef: [u8; 2] = [0xBFu8, 0xFFu8]
+    let indef_err = false
+    let _ = auth.passkey.parse_cose_public_key(indef[..]) catch {
+        _ => { indef_err = true; .Ed25519 { x: [0u8; 32] } }
+    }
+    assert(indef_err)
+
+    // Huge CBOR map count (0xBA FF FF FF FF) rejected cleanly
+    let huge: [u8; 5] = [0xBAu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let huge_err = false
+    let _ = auth.passkey.parse_cose_public_key(huge[..]) catch {
+        e => {
+            if e == (.InvalidInput { code: "cose_map_too_large" }) { huge_err = true }
+            .Ed25519 { x: [0u8; 32] }
+        }
+    }
+    assert(huge_err)
+
+    // Duplicate label (two kty=1 entries in a 2-entry map: A2 01 01 01 01) rejected
+    let dup_map: [u8; 5] = [0xA2u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8]
+    let dup_err = false
+    let _ = auth.passkey.parse_cose_public_key(dup_map[..]) catch {
+        e => {
+            if e == (.InvalidInput { code: "cose_dup_label" }) { dup_err = true }
+            .Ed25519 { x: [0u8; 32] }
+        }
+    }
+    assert(dup_err)
+
+    // BS=1 without BE=1 (flags = 0x11) rejected
+    let bad_flags = rev_make_auth_data("app.example.com", 0x11u8, 0u32)
+    let bs_err = false
+    let _ = auth.passkey.parse_authenticator_data(bad_flags.view_of()) catch {
+        e => {
+            if e == (.InvalidInput { code: "auth_data_bs_without_be" }) { bs_err = true }
+            auth.passkey.AuthenticatorData {
+                rp_id_hash: [0u8; 32], user_present: false, user_verified: false,
+                backup_eligible: false, backup_state: false, attested_data_included: false,
+                extensions_included: false, sign_count: 0u32, aaguid: .None,
+                credential_id: .None, public_key_cbor: .None,
+            }
+        }
+    }
+    assert(bs_err)
+
+    // clientDataJSON with extra whitespace and escaped slash
+    let cd_raw = std.bytes.of_str("  { \"type\" : \"webauthn.get\" , \"challenge\" : \"abc-123\" , \"origin\" : \"https:\\/\\/app.example.com\" , \"crossOrigin\" : false } ")
+    let parsed_cd = auth.passkey.parse_client_data(cd_raw.view_of())?
+    assert(parsed_cd.origin == "https://app.example.com")
+    assert(!parsed_cd.cross_origin)
+}
+
+test "review_oidc_edge_cases" {
+    let secret = std.bytes.of_str("super-secret-hs256-key-32-bytes!")
+    let opts = auth.oidc.IdTokenVerifyOptions {
+        provider_name: "test",
+        expected_issuer: "https://idp.example.com",
+        expected_client_id: "client-a",
+        require_nonce: false,
+        require_verified_email: false,
+    }
+
+    provide { auth.core.Entropy.Deterministic(22u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.oidc.JwsVerifier.Default } {
+            provide { auth.core.NonceStore.Memory, auth.oidc.JwksCache.Memory } {
+                // 1) Reject 2-segment or 4-segment JWT
+                let two_seg_err = false
+                let _ = auth.oidc.verify_id_token("aaa.bbb", .None, .Some(secret.clone()), opts.clone()) catch {
+                    _ => { two_seg_err = true; auth.oidc.IdTokenClaims { alg: "", kid: .None, iss: "", sub: "", aud: [], azp: .None, exp: 0, nbf: .None, iat: .None, nonce: .None, email: .None, email_verified: false, at_hash: .None } }
+                }
+                assert(two_seg_err)
+
+                let four_seg_err = false
+                let _ = auth.oidc.verify_id_token("a.b.c.d", .None, .Some(secret.clone()), opts.clone()) catch {
+                    _ => { four_seg_err = true; auth.oidc.IdTokenClaims { alg: "", kid: .None, iss: "", sub: "", aud: [], azp: .None, exp: 0, nbf: .None, iat: .None, nonce: .None, email: .None, email_verified: false, at_hash: .None } }
+                }
+                assert(four_seg_err)
+
+                // 2) Single aud with mismatched azp MUST fail
+                let bad_azp_jwt = rev_make_hs256_jwt(
+                    "{\"alg\":\"HS256\"}",
+                    "{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"client-a\",\"azp\":\"other-client\",\"exp\":1700000500}",
+                    secret.view_of()
+                )
+                let azp_err = false
+                let _ = auth.oidc.verify_id_token(bad_azp_jwt, .None, .Some(secret.clone()), opts.clone()) catch {
+                    _ => { azp_err = true; auth.oidc.IdTokenClaims { alg: "", kid: .None, iss: "", sub: "", aud: [], azp: .None, exp: 0, nbf: .None, iat: .None, nonce: .None, email: .None, email_verified: false, at_hash: .None } }
+                }
+                assert(azp_err)
+
+                // 3) Malformed non-integer nbf MUST fail (not silently ignored)
+                let bad_nbf_jwt = rev_make_hs256_jwt(
+                    "{\"alg\":\"HS256\"}",
+                    "{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"client-a\",\"exp\":1700000500,\"nbf\":\"tomorrow\"}",
+                    secret.view_of()
+                )
+                let nbf_err = false
+                let _ = auth.oidc.verify_id_token(bad_nbf_jwt, .None, .Some(secret.clone()), opts.clone()) catch {
+                    _ => { nbf_err = true; auth.oidc.IdTokenClaims { alg: "", kid: .None, iss: "", sub: "", aud: [], azp: .None, exp: 0, nbf: .None, iat: .None, nonce: .None, email: .None, email_verified: false, at_hash: .None } }
+                }
+                assert(nbf_err)
+
+                // 4) email_verified must be strict JSON boolean true (not string "true" or int 1)
+                let str_ev_jwt = rev_make_hs256_jwt(
+                    "{\"alg\":\"HS256\"}",
+                    "{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"client-a\",\"exp\":1700000500,\"email\":\"a@example.com\",\"email_verified\":\"true\"}",
+                    secret.view_of()
+                )
+                let claims_str_ev = auth.oidc.verify_id_token(str_ev_jwt, .None, .Some(secret.clone()), opts.clone())?
+                assert(!claims_str_ev.email_verified)
+
+                let int_ev_jwt = rev_make_hs256_jwt(
+                    "{\"alg\":\"HS256\"}",
+                    "{\"iss\":\"https://idp.example.com\",\"sub\":\"u1\",\"aud\":\"client-a\",\"exp\":1700000500,\"email\":\"a@example.com\",\"email_verified\":1}",
+                    secret.view_of()
+                )
+                let claims_int_ev = auth.oidc.verify_id_token(int_ev_jwt, .None, .Some(secret.clone()), opts.clone())?
+                assert(!claims_int_ev.email_verified)
+
+                // 5) Apple form_post with '=' inside value and '+' -> space, plus malformed '%' rejected
+                let st = auth.core.NonceStore.issue("oidc_state", "apple|com.verx.app|https://app.example.com/cb", 300)?
+                let form = "code=abc%2Bdef=ghi==&state=${st.expose()}&user=%7B%22email%22%3A%22alice%40example.com%22%2C%22name%22%3A%7B%22firstName%22%3A%22Alice+B%22%7D%7D"
+                let cb = auth.oidc.parse_form_post_callback(form, "apple", "com.verx.app", "https://app.example.com/cb")?
+                assert(cb.code == "abc+def=ghi==")
+                match cb.apple_user {
+                    .Some(u) => {
+                        assert(u.email == .Some("alice@example.com"))
+                        assert(u.first_name == .Some("Alice B"))
+                    }
+                    .None => assert(false)
+                }
+
+                let bad_pct_err = false
+                let _ = auth.oidc.form_decode("hello%2") catch {
+                    _ => { bad_pct_err = true; "" }
+                }
+                assert(bad_pct_err)
+
+                // 6) Apple client_secret JSON injection rejected
+                let inj_err = false
+                let _ = auth.oidc.build_apple_client_secret_input("TEAM\"123", "KID1", "com.app", 1_700_000_000, 3600) catch {
+                    _ => { inj_err = true; auth.oidc.AppleClientSecretInput { header_b64: "", payload_b64: "", signing_input: "", expires_at: 0 } }
+                }
+                assert(inj_err)
+
+                // 7) JwksCache no-store preserves anti-stampede cooldown
+                auth.oidc.JwksCache.put("https://nostore.example.com", auth.oidc.Jwks { keys: [] }, "no-store", 60, 3600)
+                assert(auth.oidc.JwksCache.find_key("https://nostore.example.com", "k1") is .None)
+                assert(!auth.oidc.JwksCache.allow_unknown_kid_refresh("https://nostore.example.com", 10))
+            }
+        }
+    }
+}
+
+test "review_totp_session_and_client_edge_cases" {
+    let secret = std.bytes.of_str("12345678901234567890")
+    let cfg = auth.totp.TotpConfig {}
+
+    // 1) TOTP negative timestamp fails in verify_totp_code and step_s == 0 fails
+    let neg_err = false
+    let _ = auth.totp.verify_totp_code(secret.view_of(), "123456", -1, cfg) catch {
+        e => {
+            if e == (.InvalidInput { code: "totp_negative_time" }) { neg_err = true }
+            .None
+        }
+    }
+    assert(neg_err)
+
+    let zero_step_err = false
+    let _ = auth.totp.totp_at(secret.view_of(), 1_700_000_000, auth.totp.TotpConfig { step_s: 0 }) catch {
+        _ => { zero_step_err = true; "" }
+    }
+    assert(zero_step_err)
+
+    // 2) TOTP skew-window replay: step N accepted, then step N-1 (still in ±1 skew!) MUST fail
+    let key = auth.core.parse_key_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+    let ring = auth.core.SecretKeyRing.new("k1", key)?
+    provide { auth.core.Entropy.Deterministic(77u64), auth.core.TestClock.Memory(1_700_000_010) } {
+        provide { auth.core.WallClock.FromTestClock, auth.totp.TotpStore.Memory } {
+            let enr = auth.totp.enroll("usr_t1", "Verx", "alice@example.com", ring, cfg, 4u64)?
+            let raw_sec = auth.core.base32_decode(enr.secret_base32)?
+            let code_now = auth.totp.totp_at(raw_sec.view_of(), 1_700_000_010, cfg)?
+            let code_prev = auth.totp.totp_at(raw_sec.view_of(), 1_700_000_010 - 30, cfg)?
+
+            let accepted_step = auth.totp.verify_enrolled("usr_t1", code_now, ring, 1)?
+            assert(accepted_step > 0)
+
+            let prev_rejected = false
+            let _ = auth.totp.verify_enrolled("usr_t1", code_prev, ring, 1) catch {
+                _ => { prev_rejected = true; -1i64 }
+            }
+            assert(prev_rejected)
+
+            // Recovery code with whitespace + hyphen works once, then fails
+            let rc = "  	${enr.recovery_codes[0]}\n"
+            auth.totp.verify_recovery_code("usr_t1", rc)?
+            let rc_replay_err = false
+            auth.totp.verify_recovery_code("usr_t1", enr.recovery_codes[0].clone()) catch {
+                _ => { rc_replay_err = true }
+            }
+            assert(rc_replay_err)
+        }
+    }
+
+    // 3) Cookie parsing edge cases
+    assert(auth.session.parse_cookie("a=1; __Host-session=tok=123; b=2", "__Host-session") == .Some("tok=123"))
+    assert(auth.session.parse_cookie("  __Host-session = \"quoted-tok\" ; other=x", "__Host-session") == .Some("quoted-tok"))
+    assert(auth.session.parse_cookie("__Host-session=   ; a=1", "__Host-session") is .None)
+    assert(auth.session.parse_cookie("a=1; b=2", "__Host-session") is .None)
+
+    // 4) CSRF mixed-case Sec-Fetch-Site passes, cross-site fails
+    let site = auth.core.Site.of("https://app.example.com")?
+    auth.session.check_csrf("POST", .Some(" https://app.example.com "), .Some(" Same-Origin "), site, true)?
+    let csrf_err = false
+    auth.session.check_csrf("DELETE", .None, .Some("cross-site"), site, true) catch {
+        e => { if e == .CrossSiteForbidden { csrf_err = true } }
+    }
+    assert(csrf_err)
+
+    // 5) Email normalization edge cases
+    assert(auth.otp.normalize_email("  Alice+Tag@Example.COM ") == .Some("alice+tag@example.com"))
+    assert(auth.otp.normalize_email("a@@example.com") is .None)
+    assert(auth.otp.normalize_email("a b@example.com") is .None)
+    assert(auth.otp.normalize_email("a\r\n@example.com") is .None)
+    assert(auth.otp.normalize_email("@example.com") is .None)
+
+    // 6) Client start_browser_pkce percent-encodes scope and redirect_uri
+    provide { auth.core.Entropy.Deterministic(88u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock } {
+            provide { auth.core.NonceStore.Memory } {
+                let start = auth.client.start_browser_pkce(
+                    "https://auth.example.com/authorize",
+                    "app-1",
+                    "http://127.0.0.1:8080/cb",
+                    "openid email",
+                    300
+                )?
+                assert(start.authorization_url.contains("scope=openid%20email"))
+                assert(start.authorization_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb"))
+            }
+        }
+    }
+
+    // 7) SQL projection never interpolates hostile user input into SQL
+    let hostile = "'; DROP TABLE auth_accounts; --"
+    let stmt = auth.projection.upsert_account("usr_1", hostile, 1_700_000_000)
+    assert(!stmt.sql.contains("DROP TABLE"))
+    assert(stmt.sql.contains("?2"))
+    assert(stmt.params.len() == 3u64)
+}

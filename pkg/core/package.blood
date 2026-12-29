@@ -1,0 +1,6 @@
+/// auth.core — Pure-Blood cryptographic & protocol primitives for verx-auth (caps: []).
+Package {
+    name: "auth.core"
+    version: "0.1.0"
+    caps: []
+}

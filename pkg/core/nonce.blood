@@ -1,0 +1,87 @@
+namespace auth.core
+
+/// Lowercase hex SHA-256 digest of a UTF-8 string.
+pub fn sha256_hex(input: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(input).view_of()))
+}
+
+/// Generate a 32-byte (256-bit) cryptographically random opaque token as 43-char Base64URL.
+pub fn generate_token_32() -> std.Redacted<str> needs { Entropy } fails { AuthError } {
+    let raw = Entropy.bytes(32u64)?
+    if raw.len() != 32u64 {
+        fail .Unavailable { code: "entropy_short" }
+    }
+    std.Redacted.new<str>(b64url_encode(raw.view_of()))
+}
+
+/// Stored record for a one-time state/nonce token.
+@derive(Eq, Show)
+pub struct OneTimeRecord {
+    pub kind: str
+    pub token_hash: str
+    pub binding: str
+    pub expires_at: i64
+}
+
+/// Single-use state/nonce store service (caps: []).
+/// Tokens are domain-separated by kind (e.g. "oauth_state", "oidc_nonce")
+/// and stored only as SHA-256 digests.
+pub shareable service NonceStore {
+    /// Issue a fresh 32-byte one-time token bound to binding valid for ttl_s seconds.
+    fn issue(kind: str, binding: str, ttl_s: i64) -> std.Redacted<str> fails { AuthError }
+    /// Atomically verify and consume token for kind. Returns its binding once, then None.
+    fn consume(kind: str, token: str) -> Option<str> fails { AuthError }
+}
+
+/// Pure in-memory NonceStore for testing and single-node prototypes.
+pub layer NonceStore.Memory: NonceStore needs { Entropy, WallClock } {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<OneTimeRecord>>> = std.sync.Shared.new_mutex(Vec.new<OneTimeRecord>())
+
+    fn issue(kind: str, binding: str, ttl_s: i64) -> std.Redacted<str> fails { AuthError } {
+        if kind.is_empty() || ttl_s <= 0 {
+            fail .InvalidInput { code: "nonce_params" }
+        }
+        let token = generate_token_32()?
+        let hash = sha256_hex("${kind}|${token.expose()}")
+        let now = WallClock.now_s()
+        std.sync.Shared.with_mutex(entries) { mut xs =>
+            let kept: Vec<OneTimeRecord> = Vec.new<OneTimeRecord>()
+            for r in xs {
+                if r.expires_at > now {
+                    kept.push(r.clone())
+                }
+            }
+            kept.push(OneTimeRecord {
+                kind: kind.clone(),
+                token_hash: hash,
+                binding: binding.clone(),
+                expires_at: now + ttl_s,
+            })
+            xs = kept
+        }
+        token
+    }
+
+    fn consume(kind: str, token: str) -> Option<str> fails { AuthError } {
+        if token.len() != 43u64 {
+            return .None
+        }
+        let target_hash = sha256_hex("${kind}|${token}")
+        let now = WallClock.now_s()
+        std.sync.Shared.with_mutex(entries) { mut xs =>
+            let found: Option<str> = .None
+            let kept: Vec<OneTimeRecord> = Vec.new<OneTimeRecord>()
+            for r in xs {
+                if r.expires_at <= now {
+                    // drop expired
+                } else if found is .None && r.kind == kind && ct_eq(r.token_hash, target_hash) {
+                    found = .Some(r.binding.clone())
+                } else {
+                    kept.push(r.clone())
+                }
+            }
+            xs = kept
+            found
+        }
+    }
+}

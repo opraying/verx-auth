@@ -1,0 +1,79 @@
+namespace auth.session
+
+test "session_lifecycle_touch_fresh_and_elevate" {
+    let rules = SessionRules {}
+    provide { auth.core.Entropy.Deterministic(11u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, SessionStore.Memory } {
+            let tok = start("user-1", "MacBook Pro", "", rules)?
+            let raw = tok.expose().to_owned()
+            assert(raw.len() == 43u64)
+
+            let s0 = who(raw.clone(), rules)? ?? fail auth.core.AuthError.InvalidCredentials
+            assert(s0.user_id == "user-1")
+            assert(s0.fresh)
+            assert(s0.last_seen == 1_700_000_000)
+
+            // Within touch debounce (30s < 60s): last_seen unchanged
+            auth.core.TestClock.advance(30)
+            let s1 = who(raw.clone(), rules)? ?? fail auth.core.AuthError.InvalidCredentials
+            assert(s1.last_seen == 1_700_000_000)
+            assert(s1.fresh)
+
+            // Past touch debounce (60s): last_seen updated
+            auth.core.TestClock.advance(30)
+            let s2 = who(raw.clone(), rules)? ?? fail auth.core.AuthError.InvalidCredentials
+            assert(s2.last_seen == 1_700_000_060)
+
+            // Past fresh window (900s): fresh == false, require_fresh -> 403
+            auth.core.TestClock.advance(900)
+            let s3 = who(raw.clone(), rules)? ?? fail auth.core.AuthError.InvalidCredentials
+            assert(!s3.fresh)
+            assert((try require_fresh(.Some(s3))) is .Err(.FreshAuthRequired))
+
+            // Step-up elevate restores fresh == true while preserving created_at
+            let s4 = elevate(raw.clone(), rules)?
+            assert(s4.fresh)
+            assert(s4.created_at == 1_700_000_000)
+            assert(s4.fresh_since == 1_700_000_960)
+        }
+    }
+}
+
+test "session_transport_csrf_and_ambiguous_credentials" {
+    let site = auth.core.Site.of("https://app.verx.dev")?
+    let rules = SessionRules {}
+    assert(cookie_name(site) == "__Host-session")
+
+    provide { auth.core.Entropy.Deterministic(12u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, SessionStore.Memory } {
+            let tok = start("user-2", "iPhone", "", rules)?
+            let raw = tok.expose().to_owned()
+
+            // Cookie + Bearer together -> 400 AmbiguousCredentials
+            let amb = try authenticate_request(
+                "GET", .Some(raw.clone()), .Some("Bearer ${raw}"), .None, .None, site, rules
+            )
+            assert(amb is .Err(.AmbiguousCredentials))
+
+            // Cross-site POST -> 403 CrossSiteForbidden
+            let xsite = try authenticate_request(
+                "POST", .Some(raw.clone()), .None, .Some("https://evil.example"), .Some("cross-site"), site, rules
+            )
+            assert(xsite is .Err(.CrossSiteForbidden))
+
+            // Same-origin cookie POST -> allowed
+            let ok_cookie = authenticate_request(
+                "POST", .Some(raw.clone()), .None, .Some("https://app.verx.dev"), .Some("same-origin"), site, rules
+            )?
+            assert(ok_cookie.via_cookie)
+            assert(require_session(ok_cookie.session)?.user_id == "user-2")
+
+            // Native app Bearer POST without Origin/Sec-Fetch-Site -> allowed
+            let ok_app = authenticate_request(
+                "POST", .None, .Some("Bearer ${raw}"), .None, .None, site, rules
+            )?
+            assert(!ok_app.via_cookie)
+            assert(require_session(ok_app.session)?.user_id == "user-2")
+        }
+    }
+}

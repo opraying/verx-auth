@@ -1,0 +1,289 @@
+namespace auth.session
+
+/// Session lifetime & debounce rules (all durations in seconds).
+/// Defaults follow modern opaque-session best practices (7d idle / 30d max / 60s touch / 15m fresh).
+pub struct SessionRules {
+    /// Idle timeout: 7 days (604,800s).
+    pub idle: i64 = 604_800
+    /// Absolute maximum session lifetime: 30 days (2,592,000s).
+    pub longest: i64 = 2_592_000
+    /// Minimum interval before persisting a last_seen touch: 60s.
+    pub touch: i64 = 60
+    /// Recent-authentication window for sensitive actions: 15 minutes (900s).
+    pub fresh: i64 = 900
+    /// Maximum device label length in bytes.
+    pub max_device_len: u64 = 100u64
+}
+
+/// Active verified session view returned to handlers.
+@derive(Eq, Show)
+pub struct Session {
+    pub user_id: str
+    pub device: str
+    pub created_at: i64
+    pub last_seen: i64
+    pub fresh_since: i64
+    pub fresh: bool
+}
+
+/// Persisted session row. Holds ONLY token_hash (SHA-256 hex), never raw token.
+@derive(Eq, Show)
+pub struct SessionRecord {
+    pub token_hash: str
+    pub user_id: str
+    pub device: str
+    pub created_at: i64
+    pub last_seen: i64
+    pub fresh_since: i64
+}
+
+/// Host-provided session persistence service (caps: []).
+pub shareable service SessionStore {
+    /// Atomically delete replace_hash (if non-empty), insert record, and prune idle sessions <= prune_idle_before.
+    fn put(record: SessionRecord, replace_hash: str, prune_idle_before: i64) fails { auth.core.AuthError }
+    /// Fetch a session record by its SHA-256 token hash.
+    fn get(token_hash: str) -> Option<SessionRecord> fails { auth.core.AuthError }
+    /// Update last_seen to now_s if the row still exists and last_seen < now_s.
+    fn touch(token_hash: str, now_s: i64) fails { auth.core.AuthError }
+    /// Update fresh_since (and last_seen) to now_s for step-up re-authentication.
+    fn elevate(token_hash: str, now_s: i64) fails { auth.core.AuthError }
+    /// Delete a single session by hash (idempotent).
+    fn delete(token_hash: str) fails { auth.core.AuthError }
+    /// Delete all sessions belonging to user_id without affecting other users.
+    fn delete_all_for_user(user_id: str) fails { auth.core.AuthError }
+    /// Count active rows for user_id (diagnostics & testing).
+    fn count_for_user(user_id: str) -> u64 fails { auth.core.AuthError }
+}
+
+/// Pure in-memory SessionStore layer for testing and single-node prototypes.
+pub layer SessionStore.Memory: SessionStore {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<SessionRecord>>> = std.sync.Shared.new_mutex(Vec.new<SessionRecord>())
+
+    fn put(record: SessionRecord, replace_hash: str, prune_idle_before: i64) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let kept: Vec<SessionRecord> = Vec.new<SessionRecord>()
+            for r in xs {
+                let is_replaced = !replace_hash.is_empty() && auth.core.ct_eq(r.token_hash, replace_hash)
+                let is_idle_expired = r.last_seen <= prune_idle_before
+                if !is_replaced && !is_idle_expired {
+                    kept.push(r.clone())
+                }
+            }
+            kept.push(record.clone())
+            xs = kept
+        }
+    }
+
+    fn get(token_hash: str) -> Option<SessionRecord> fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { xs =>
+            let found: Option<SessionRecord> = .None
+            for r in xs {
+                if found is .None && auth.core.ct_eq(r.token_hash, token_hash) {
+                    found = .Some(r.clone())
+                }
+            }
+            found
+        }
+    }
+
+    fn touch(token_hash: str, now_s: i64) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let updated: Vec<SessionRecord> = Vec.new<SessionRecord>()
+            for r in xs {
+                if auth.core.ct_eq(r.token_hash, token_hash) && r.last_seen < now_s {
+                    updated.push(SessionRecord {
+                        token_hash: r.token_hash.clone(),
+                        user_id: r.user_id.clone(),
+                        device: r.device.clone(),
+                        created_at: r.created_at,
+                        last_seen: now_s,
+                        fresh_since: r.fresh_since,
+                    })
+                } else {
+                    updated.push(r.clone())
+                }
+            }
+            xs = updated
+        }
+    }
+
+    fn elevate(token_hash: str, now_s: i64) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let updated: Vec<SessionRecord> = Vec.new<SessionRecord>()
+            for r in xs {
+                if auth.core.ct_eq(r.token_hash, token_hash) {
+                    updated.push(SessionRecord {
+                        token_hash: r.token_hash.clone(),
+                        user_id: r.user_id.clone(),
+                        device: r.device.clone(),
+                        created_at: r.created_at,
+                        last_seen: now_s,
+                        fresh_since: now_s,
+                    })
+                } else {
+                    updated.push(r.clone())
+                }
+            }
+            xs = updated
+        }
+    }
+
+    fn delete(token_hash: str) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let kept: Vec<SessionRecord> = Vec.new<SessionRecord>()
+            for r in xs {
+                if !auth.core.ct_eq(r.token_hash, token_hash) {
+                    kept.push(r.clone())
+                }
+            }
+            xs = kept
+        }
+    }
+
+    fn delete_all_for_user(user_id: str) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let kept: Vec<SessionRecord> = Vec.new<SessionRecord>()
+            for r in xs {
+                if r.user_id != user_id {
+                    kept.push(r.clone())
+                }
+            }
+            xs = kept
+        }
+    }
+
+    fn count_for_user(user_id: str) -> u64 fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { xs =>
+            let n: u64 = 0u64
+            for r in xs {
+                if r.user_id == user_id {
+                    n = n + 1u64
+                }
+            }
+            n
+        }
+    }
+}
+
+/// 32 random bytes encoded as unpadded Base64URL is always 43 characters.
+const TOKEN_LEN: u64 = 43u64
+
+/// Hash a raw session token into its storage key (SHA-256 hex).
+pub fn token_hash(token: str) -> str {
+    auth.core.sha256_hex(token)
+}
+
+/// Start a new session for user_id on device.
+/// Always mints a fresh 32-byte token and invalidates before_token (session fixation defense).
+pub fn start(
+    user_id: str,
+    device: str,
+    before_token: str,
+    rules: SessionRules,
+) -> std.Redacted<str> needs { SessionStore, auth.core.Entropy, auth.core.WallClock } fails { auth.core.AuthError } {
+    if user_id.is_empty() {
+        fail .InvalidInput { code: "empty_user_id" }
+    }
+    let token = auth.core.generate_token_32()?
+    let now = auth.core.WallClock.now_s()
+    let max_len = std.num.min(device.len(), rules.max_device_len)
+    let cut = std.text.floor_char_boundary(device, max_len)
+    let safe_device = device[0..cut].clone()
+    let replace_hash = if before_token.is_empty() { "" } else { token_hash(before_token) }
+    let rec = SessionRecord {
+        token_hash: token_hash(token.expose().to_owned()),
+        user_id: user_id.clone(),
+        device: safe_device,
+        created_at: now,
+        last_seen: now,
+        fresh_since: now,
+    }
+    SessionStore.put(rec, replace_hash, now - rules.idle)?
+    token
+}
+
+/// Validate a raw session token. Returns None if malformed, unknown, idle-expired, or past longest.
+/// Touches last_seen only when elapsed >= rules.touch.
+pub fn who(
+    token: str,
+    rules: SessionRules,
+) -> Option<Session> needs { SessionStore, auth.core.WallClock } fails { auth.core.AuthError } {
+    if token.len() != TOKEN_LEN {
+        return .None
+    }
+    let now = auth.core.WallClock.now_s()
+    let hash = token_hash(token)
+    let rec = SessionStore.get(hash.clone())? ?? return .None
+    if rec.last_seen <= now - rules.idle || rec.created_at <= now - rules.longest {
+        return .None
+    }
+    let effective_last_seen = if now - rec.last_seen >= rules.touch {
+        SessionStore.touch(hash, now)?
+        now
+    } else {
+        rec.last_seen
+    }
+    .Some(Session {
+        user_id: rec.user_id.clone(),
+        device: rec.device.clone(),
+        created_at: rec.created_at,
+        last_seen: effective_last_seen,
+        fresh_since: rec.fresh_since,
+        fresh: (now - rec.fresh_since) < rules.fresh,
+    })
+}
+
+/// Re-authenticate an active session to refresh its fresh window (step-up auth).
+pub fn elevate(
+    token: str,
+    rules: SessionRules,
+) -> Session needs { SessionStore, auth.core.WallClock } fails { auth.core.AuthError } {
+    if token.len() != TOKEN_LEN {
+        fail .InvalidCredentials
+    }
+    let now = auth.core.WallClock.now_s()
+    let hash = token_hash(token)
+    let rec = SessionStore.get(hash.clone())? ?? fail .InvalidCredentials
+    if rec.last_seen <= now - rules.idle || rec.created_at <= now - rules.longest {
+        fail .InvalidCredentials
+    }
+    SessionStore.elevate(hash, now)?
+    Session {
+        user_id: rec.user_id.clone(),
+        device: rec.device.clone(),
+        created_at: rec.created_at,
+        last_seen: now,
+        fresh_since: now,
+        fresh: true,
+    }
+}
+
+/// End a single session (idempotent).
+pub fn end(token: str) needs { SessionStore } fails { auth.core.AuthError } {
+    if token.is_empty() {
+        return
+    }
+    SessionStore.delete(token_hash(token))?
+}
+
+/// Revoke all sessions for user_id across all devices.
+pub fn end_all(user_id: str) needs { SessionStore } fails { auth.core.AuthError } {
+    if user_id.is_empty() {
+        return
+    }
+    SessionStore.delete_all_for_user(user_id)?
+}
+
+/// Guard helper: require any valid session (401 if None).
+pub fn require_session(opt: Option<Session>) -> Session fails { auth.core.AuthError } {
+    (opt ?? fail .InvalidCredentials).clone()
+}
+
+/// Guard helper: require a fresh session (401 if None, 403 FreshAuthRequired if stale).
+pub fn require_fresh(opt: Option<Session>) -> Session fails { auth.core.AuthError } {
+    let s = (opt ?? fail .InvalidCredentials).clone()
+    if !s.fresh {
+        fail .FreshAuthRequired
+    }
+    s
+}

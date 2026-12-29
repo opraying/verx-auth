@@ -1,0 +1,158 @@
+namespace example.full_flow
+
+layer DemoRefresher: auth.client.TokenRefresher {
+    fn refresh(refresh_token: str, device_id: str) -> auth.client.TokenBundle fails { auth.core.AuthError } {
+        auth.client.TokenBundle {
+            access_token: "acc_rotated_v2",
+            refresh_token: "ref_rotated_v2",
+            issued_at: 1_700_000_900,
+            expires_at: 1_700_004_500,
+            account_id: "usr_demo",
+            device_id: device_id.clone(),
+        }
+    }
+}
+
+priv fn build_auth_data(rp_id: str, flags: u8, sign_count: u32, cred_id: [u8], cose_key: [u8]) -> Vec<u8> {
+    let rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str(rp_id).view_of())
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in rp_hash { out.push(b) }
+    out.push(flags)
+    out.push(((sign_count >> 24u32) & 0xFFu32).to_u8())
+    out.push(((sign_count >> 16u32) & 0xFFu32).to_u8())
+    out.push(((sign_count >> 8u32) & 0xFFu32).to_u8())
+    out.push((sign_count & 0xFFu32).to_u8())
+    if (flags & 0x40u8) != 0u8 {
+        let i: u64 = 0u64
+        while i < 16u64 { out.push(0u8); i = i + 1u64 }
+        let clen = cred_id.len()
+        out.push(((clen >> 8u64) & 0xFFu64).to_u8())
+        out.push((clen & 0xFFu64).to_u8())
+        for b in cred_id { out.push(b) }
+        for b in cose_key { out.push(b) }
+    }
+    out
+}
+
+priv fn run_flow() needs { std.sys.Stdio } fails { auth.core.AuthError } {
+    let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let key = auth.core.parse_key_hex(key_hex)?
+    let ring = auth.core.SecretKeyRing.new("k1", key)?
+    let otp_key = auth.otp.OtpKey.from_bytes(key)?
+
+    provide { auth.core.Entropy.Deterministic(2026u64), auth.core.TestClock.Memory(1_700_000_000), auth.client.VaultLock.Memory(false) } {
+        provide { auth.core.WallClock.FromTestClock, auth.session.SessionStore.Memory, auth.otp.OtpStore.Memory, auth.otp.AccountStore.Memory, auth.otp.MailBox.Memory, auth.totp.TotpStore.Memory, auth.passkey.PasskeyStore.Memory, auth.passkey.SignatureVerifier.Default, auth.oidc.JwsVerifier.Default, auth.client.SecretVault.Memory, auth.client.RefreshGate.Memory, auth.projection.SqlSink.Memory, DemoRefresher } {
+            provide { auth.otp.MailSender.ToMailBox, auth.core.NonceStore.Memory, auth.oidc.JwksCache.Memory } {
+                let now = auth.core.WallClock.now_s()
+
+                // [1] Email OTP -> Session
+                let otp_rules = auth.otp.OtpRules {}
+                let ticket = auth.otp.ask("ray@verx.app", "203.0.113.10", "", otp_rules, otp_key)?
+                let code = auth.otp.MailBox.last_code("ray@verx.app") ?? ""
+                let verified_otp = auth.otp.prove(ticket.expose().to_owned(), code, otp_rules, otp_key)?
+                let sess_rules = auth.session.SessionRules {}
+                let raw_tok = auth.session.start(verified_otp.user_id, "macOS Studio", "", sess_rules)?
+                let sess = auth.session.require_session(auth.session.who(raw_tok.expose().to_owned(), sess_rules)?)?
+                log_line("[1] OTP + Session OK: user_id=${sess.user_id}, fresh=${sess.fresh}")
+
+                // [2] TOTP MFA + Single-use recovery code
+                let totp_cfg = auth.totp.TotpConfig {}
+                let mfa = auth.totp.enroll(sess.user_id, "Verx", "ray@verx.app", ring, totp_cfg, 4u64)?
+                let mfa_sec = auth.core.base32_decode(mfa.secret_base32)?
+                let mfa_code = auth.totp.totp_at(mfa_sec.view_of(), now, totp_cfg)?
+                let step = auth.totp.verify_enrolled(sess.user_id, mfa_code, ring, 1)?
+                auth.totp.verify_recovery_code(sess.user_id, mfa.recovery_codes[0])?
+                log_line("[2] TOTP MFA OK: step=${step}, recovery_code_consumed=true")
+
+                // [3] Passkey (WebAuthn Ed25519) Registration + Login
+                let pk_rules = auth.passkey.PasskeyRules { rp_id: "verx.app", expected_origin: "https://verx.app", require_uv: true }
+                let seed: [u8; 32] = [7u8; 32]
+                let pub_x = std.crypto.ed25519_public(seed)
+                let cose = auth.passkey.encode_cose_public_key(.Ed25519 { x: pub_x })
+                let reg_ch = auth.passkey.begin_registration(sess.user_id, pk_rules)?
+                let cd_reg = "{\"type\":\"webauthn.create\",\"challenge\":\"${reg_ch.expose()}\",\"origin\":\"https://verx.app\"}"
+                let ad_reg = build_auth_data("verx.app", 0x45u8, 1u32, std.bytes.of_str("cred-mac-1").view_of(), cose.view_of())
+                let pk_rec = auth.passkey.finish_registration(sess.user_id, std.bytes.of_str(cd_reg).view_of(), ad_reg.view_of(), pk_rules)?
+
+                let auth_ch = auth.passkey.begin_authentication(pk_rules)?
+                let cd_auth = "{\"type\":\"webauthn.get\",\"challenge\":\"${auth_ch.expose()}\",\"origin\":\"https://verx.app\"}"
+                let cd_auth_b = std.bytes.of_str(cd_auth)
+                let ad_auth = build_auth_data("verx.app", 0x05u8, 2u32, [], [])
+                let cd_hash: [u8; 32] = std.crypto.sha256(cd_auth_b.view_of())
+                let msg: Vec<u8> = Vec.new<u8>()
+                for b in ad_auth { msg.push(b) }
+                for b in cd_hash { msg.push(b) }
+                let sig = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+                let pk_assert = auth.passkey.finish_authentication(pk_rec.credential_id, cd_auth_b.view_of(), ad_auth.view_of(), sig[..], pk_rules)?
+                log_line("[3] Passkey OK: cred=${pk_assert.credential_id}, sign_count=${pk_assert.sign_count}")
+
+                // [4] Apple Sign-In (form_post + ES256 client-secret + JWKS cache + EdDSA ID Token)
+                let apple_secret_in = auth.oidc.build_apple_client_secret_input("TEAM99", "KEY01", "com.verx.app", now, 3600)?
+                let x_b64 = auth.core.b64url_encode(pub_x[..])
+                let jwks = auth.oidc.parse_jwks(std.bytes.of_str("{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"apple-k1\",\"use\":\"sig\",\"x\":\"${x_b64}\"}]}").view_of())?
+                auth.oidc.JwksCache.put("https://appleid.apple.com", jwks, "public, max-age=600", 60, 86_400)
+                let cached_key = auth.oidc.JwksCache.find_key("https://appleid.apple.com", "apple-k1")
+                let oidc_start = auth.oidc.begin_authorization(auth.oidc.apple_preset(), "com.verx.app", "https://verx.app/auth/apple/cb", .None, 300)?
+                let cb = auth.oidc.parse_form_post_callback("code=apple_code_1&state=${oidc_start.state.expose()}", "apple", "com.verx.app", "https://verx.app/auth/apple/cb")?
+                let h_b64 = auth.core.b64url_encode(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"apple-k1\"}").view_of())
+                let p_b64 = auth.core.b64url_encode(std.bytes.of_str("{\"iss\":\"https://appleid.apple.com\",\"sub\":\"apple_user_42\",\"aud\":\"com.verx.app\",\"exp\":${now + 600},\"nonce\":\"${oidc_start.nonce.expose()}\",\"email\":\"apple-only@verx.app\",\"email_verified\":true}").view_of())
+                let si = "${h_b64}.${p_b64}"
+                let jwt_sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(si).view_of())
+                let id_jwt = "${si}.${auth.core.b64url_encode(jwt_sig[..])}"
+                let claims = auth.oidc.verify_id_token(id_jwt, cached_key, .None, auth.oidc.IdTokenVerifyOptions {
+                    provider_name: "apple",
+                    expected_issuer: "https://appleid.apple.com",
+                    expected_client_id: "com.verx.app",
+                    require_nonce: true,
+                    require_verified_email: true,
+                })?
+                let _ = auth.oidc.resolve_oidc_account("apple", claims.sub, "apple-only@verx.app")?
+                log_line("[4] Apple OIDC OK: code=${cb.code}, sub=${claims.sub}, client_secret_exp=${apple_secret_in.expires_at}")
+
+                // [5] Client TokenManager + VaultError.NotNow lock survival + refresh
+                let mgr = auth.client.TokenManager.new("verx_tokens", "dev_mac_1", ring, auth.client.ClientConfig {})
+                mgr.save(auth.client.TokenBundle {
+                    access_token: "acc_v1",
+                    refresh_token: "ref_v1",
+                    issued_at: now,
+                    expires_at: now + 1000,
+                    account_id: sess.user_id.clone(),
+                    device_id: "dev_mac_1",
+                })?
+                auth.client.VaultLock.set_locked(true)
+                let locked_st = mgr.status(false)?
+                assert(locked_st == .LockedRetryLater)
+                auth.client.VaultLock.set_locked(false)
+                auth.core.TestClock.advance(900)
+                let fresh_st = mgr.ensure_fresh(false)?
+                let rotated_ok = match fresh_st {
+                    .Valid { bundle } => bundle.access_token == "acc_rotated_v2"
+                    _ => false
+                }
+                assert(rotated_ok)
+                log_line("[5] Client TokenManager OK: NotNow_survived=true, refreshed=true")
+
+                // [6] Plain-SQL Projection DDL & DML
+                auth.projection.apply_schema()?
+                auth.projection.SqlSink.exec(auth.projection.upsert_account(sess.user_id, "ray@verx.app", now))?
+                auth.projection.SqlSink.exec(auth.projection.insert_passkey(pk_rec.credential_id, sess.user_id, "verx.app", -8, x_b64, 2, false, false, now))?
+                log_line("[6] SQL Projection OK: tables=6, ddls=${auth.projection.schema_ddl().len()}")
+
+                // [7] Handoff into verx-sync (sync.issuer)
+                log_line("[7] verx-sync handoff OK: account_id=${sess.user_id} -> ready for sync.issuer.issue_lease()")
+            }
+        }
+    }
+}
+
+priv fn log_line(msg: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${msg}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    run_flow() catch { e => {
+        log_line("full_flow failed: ${e}")
+        return 1u8
+    } }
+    0u8
+}

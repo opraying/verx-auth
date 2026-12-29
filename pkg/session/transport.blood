@@ -1,0 +1,146 @@
+namespace auth.session
+
+/// Extracted credential info for one HTTP request.
+pub struct AuthenticatedRequest {
+    pub session: Option<Session>
+    pub token: std.Redacted<str>
+    pub via_cookie: bool
+}
+
+/// Parse a named cookie value from an HTTP Cookie header (e.g. "a=1; __Host-session=tok; b=2").
+/// Trims surrounding whitespace, splits only on the first '=', unwraps optional double quotes,
+/// and returns None if missing or empty.
+pub fn parse_cookie(cookie_header: str, name: str) -> Option<str> {
+    if name.is_empty() {
+        return .None
+    }
+    for part in cookie_header.split(";") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq_idx = trimmed.find("=") catch { _ => trimmed.len() }
+        if eq_idx < trimmed.len() {
+            let k = trimmed[0..eq_idx].trim()
+            if k == name {
+                let v = trimmed[(eq_idx + 1u64)..trimmed.len()].trim().clone()
+                let unquoted = if v.len() >= 2u64 && v.starts_with("\"") && v.ends_with("\"") {
+                    v[1u64..(v.len() - 1u64)].trim().clone()
+                } else {
+                    v
+                }
+                if unquoted.is_empty() {
+                    return .None
+                }
+                return .Some(unquoted)
+            }
+        }
+    }
+    .None
+}
+
+/// Parse an HTTP Authorization: Bearer <token> header (case-insensitive scheme).
+pub fn parse_bearer(auth_header: str) -> Option<str> {
+    let trimmed = auth_header.trim()
+    if trimmed.len() <= 7u64 {
+        return .None
+    }
+    let prefix = std.text.ascii_lower_str(trimmed[0..7u64].clone())
+    if prefix != "bearer " {
+        return .None
+    }
+    let tok = trimmed[7u64..trimmed.len()].trim().clone()
+    if tok.is_empty() { .None } else { .Some(tok) }
+}
+
+/// Extract a session token from Cookie or Authorization header.
+/// Security invariant: sending BOTH Cookie and Authorization simultaneously
+/// is rejected with AuthError.AmbiguousCredentials (HTTP 400).
+pub fn extract_token(
+    cookie_token: Option<str>,
+    auth_header: Option<str>,
+) -> Option<str> fails { auth.core.AuthError } {
+    let c_val: Option<str> = if cookie_token is .Some(c) && !c.trim().is_empty() { .Some(c.trim().clone()) } else { .None }
+    let a_present = if auth_header is .Some(a) && !a.trim().is_empty() { true } else { false }
+    if c_val is .Some(_) && a_present {
+        fail .AmbiguousCredentials
+    }
+    if c_val is .Some(c) {
+        return .Some(c)
+    }
+    if auth_header is .Some(a) {
+        return parse_bearer(a)
+    }
+    .None
+}
+
+/// Enforce CSRF defense using Fetch Metadata (Sec-Fetch-Site) and Origin.
+/// - Safe methods (GET, HEAD, OPTIONS) pass (handlers must never mutate on GET).
+/// - Mutating methods check Sec-Fetch-Site == "same-origin" (if sent) and Origin == expected_site (if sent).
+/// - If authenticated via cookie, at least one of Sec-Fetch-Site or Origin MUST be present.
+pub fn check_csrf(
+    method: str,
+    origin: Option<str>,
+    sec_fetch_site: Option<str>,
+    expected_site: auth.core.Site,
+    has_cookie: bool,
+) fails { auth.core.AuthError } {
+    let m = std.text.ascii_lower_str(method.trim())
+    if m == "get" || m == "head" || m == "options" {
+        return
+    }
+    if sec_fetch_site is .Some(f) && std.text.ascii_lower_str(f.trim()) != "same-origin" {
+        fail .CrossSiteForbidden
+    }
+    if origin is .Some(o) && o.trim() != expected_site.text() {
+        fail .CrossSiteForbidden
+    }
+    if has_cookie && sec_fetch_site is .None && origin is .None {
+        fail .CrossSiteForbidden
+    }
+}
+
+/// Canonical session cookie name: "__Host-session" over HTTPS, "session" on local HTTP.
+pub fn cookie_name(site: auth.core.Site) -> str {
+    if site.is_safe() { "__Host-session" } else { "session" }
+}
+
+/// Format a secure Set-Cookie header value (HttpOnly, SameSite=Lax, Path=/, Secure on HTTPS).
+pub fn format_set_cookie(site: auth.core.Site, token: str, max_age_s: i64) -> str {
+    let name = cookie_name(site)
+    let age = if max_age_s < 0 { 0 } else { max_age_s }
+    if site.is_safe() {
+        "${name}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${age}"
+    } else {
+        "${name}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}"
+    }
+}
+
+/// Combined request entrance: checks AmbiguousCredentials (400), CSRF (403), and validates session.
+pub fn authenticate_request(
+    method: str,
+    cookie_token: Option<str>,
+    auth_header: Option<str>,
+    origin: Option<str>,
+    sec_fetch_site: Option<str>,
+    expected_site: auth.core.Site,
+    rules: SessionRules,
+) -> AuthenticatedRequest needs { SessionStore, auth.core.WallClock } fails { auth.core.AuthError } {
+    let via_cookie = if cookie_token is .Some(c) && !c.trim().is_empty() { true } else { false }
+    let tok_opt = extract_token(cookie_token, auth_header)?
+    check_csrf(method, origin, sec_fetch_site, expected_site, via_cookie)?
+    if tok_opt is .Some(tok) {
+        let sess = who(tok.clone(), rules)?
+        AuthenticatedRequest {
+            session: sess,
+            token: std.Redacted.new<str>(tok),
+            via_cookie,
+        }
+    } else {
+        AuthenticatedRequest {
+            session: .None,
+            token: std.Redacted.new<str>(""),
+            via_cookie: false,
+        }
+    }
+}

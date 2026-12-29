@@ -1,0 +1,83 @@
+namespace auth.core
+
+/// Validated server origin as browsers send it in Origin (e.g. "https://app.example.com").
+/// Allows plain http:// ONLY for loopback hosts (localhost, 127.0.0.1, [::1]).
+@derive(Eq, Show)
+pub struct Site {
+    priv url: str
+}
+
+const LOOPBACK_HOSTS: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
+
+/// Parse and validate a Site origin from server configuration.
+pub fn Site.of(said: str) -> Site fails { AuthError } {
+    let safe = said.starts_with("https://")
+    if !safe && !said.starts_with("http://") {
+        fail .ConfigurationError { code: "site_scheme" }
+    }
+    let rest = said[(if safe { 8u64 } else { 7u64 })..said.len()].clone()
+    let host = ""
+    for own in LOOPBACK_HOSTS {
+        if rest == own || rest.starts_with("${own}:") {
+            host = own.clone()
+        }
+    }
+    let is_loopback = !host.is_empty()
+    if !is_loopback {
+        let parts: Vec<str> = [p.clone() for p in rest.split(":")]
+        host = parts[0].clone()
+    }
+    let after = rest[host.len()..rest.len()].clone()
+    if ["/", "?", "#", "@"].any({ sign => rest.contains(sign) }) {
+        fail .ConfigurationError { code: "site_path_forbidden" }
+    }
+    if !is_loopback && (host.is_empty() || !std.bytes.of_str(host).all({ c =>
+        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+    })) {
+        fail .ConfigurationError { code: "site_host" }
+    }
+    if !safe && !is_loopback {
+        fail .ConfigurationError { code: "site_https_required" }
+    }
+    if !after.is_empty() {
+        let port = std.num.parse_u16(after[1..after.len()].clone()) ?? 0u16
+        if port == 0u16 || after != ":${port}" {
+            fail .ConfigurationError { code: "site_port" }
+        }
+        if port == (if safe { 443u16 } else { 80u16 }) {
+            fail .ConfigurationError { code: "site_default_port" }
+        }
+    }
+    Site { url: said.clone() }
+}
+
+pub fn Site.text(s: Site) -> str { s.url.clone() }
+pub fn Site.is_safe(s: Site) -> bool { s.url.starts_with("https://") }
+
+/// Check whether a return_to redirect target is a strictly safe relative path.
+/// Blocks open-redirect vectors: protocol-relative //evil.com, backslash /\evil.com,
+/// absolute URLs https://evil.com, javascript:, CRLF/control chars.
+pub fn is_safe_return_to(raw: str) -> bool {
+    let bytes = std.bytes.of_str(raw)
+    if bytes.is_empty() || bytes[0] != '/' {
+        return false
+    }
+    if bytes.len() >= 2u64 && (bytes[1] == '/' || bytes[1] == '\\') {
+        return false
+    }
+    for b in bytes {
+        if b <= 0x1Fu8 || b == 0x7Fu8 || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Sanitize a return_to parameter, returning fallback if unsafe.
+pub fn sanitize_return_to(raw: str, fallback: str) -> str {
+    if is_safe_return_to(raw) {
+        raw.clone()
+    } else {
+        fallback.clone()
+    }
+}

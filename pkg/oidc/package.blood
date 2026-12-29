@@ -1,0 +1,10 @@
+/// auth.oidc — Pure sans-I/O OIDC Relying Party, JWKS Cache, Apple/Google/GitHub presets (caps: []).
+Package {
+    name: "auth.oidc"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core", source: .Workspace }
+        Dep { name: "auth.otp", source: .Workspace }
+    ]
+}

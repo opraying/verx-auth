@@ -1,0 +1,388 @@
+namespace auth.client
+
+/// Vault error taxonomy for platform keychain / secure enclave adapters.
+/// CRITICAL INVARIANT: NotNow means the device keychain/enclave is temporarily locked;
+/// callers MUST preserve session state and retry later — NEVER treat NotNow as signed out!
+@derive(Eq, Show)
+pub enum VaultError {
+    /// Device is locked / keychain unavailable right now; retry after unlock.
+    NotNow,
+    /// Key does not exist in the vault.
+    NotFound,
+    /// Underlying platform vault failure.
+    Failed { code: str },
+}
+
+/// Host-provided secret storage service (maps to platform keychain / secure enclave).
+pub shareable service SecretVault {
+    fn keep(key: str, value: str) fails { VaultError }
+    fn read(key: str) -> str fails { VaultError }
+    fn remove(key: str) fails { VaultError }
+}
+
+/// Test-only lock controller for simulating device lock (VaultError.NotNow).
+pub shareable service VaultLock {
+    fn is_locked() -> bool
+    fn set_locked(locked: bool)
+}
+
+pub layer VaultLock.Memory(initially_locked: bool): VaultLock {
+    let locked: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(initially_locked)
+
+    fn is_locked() -> bool {
+        std.sync.Shared.with_mutex(locked) { v => v }
+    }
+
+    fn set_locked(v: bool) {
+        std.sync.Shared.with_mutex(locked) { mut cur => cur = v }
+    }
+}
+
+/// Pure in-memory SecretVault layer honoring VaultLock (returns VaultError.NotNow when locked).
+pub layer SecretVault.Memory: SecretVault needs { VaultLock } {
+    let items: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex(Vec.new<(str, str)>())
+
+    fn keep(key: str, value: str) fails { VaultError } {
+        if VaultLock.is_locked() {
+            fail .NotNow
+        }
+        std.sync.Shared.with_mutex(items) { mut xs =>
+            let next: Vec<(str, str)> = Vec.new<(str, str)>()
+            for pair in xs {
+                if pair.0 != key {
+                    next.push((pair.0.clone(), pair.1.clone()))
+                }
+            }
+            next.push((key.clone(), value.clone()))
+            xs = next
+        }
+    }
+
+    fn read(key: str) -> str fails { VaultError } {
+        if VaultLock.is_locked() {
+            fail .NotNow
+        }
+        let found = std.sync.Shared.with_mutex(items) { xs =>
+            let res: Option<str> = .None
+            for pair in xs {
+                if pair.0 == key {
+                    res = .Some(pair.1.clone())
+                }
+            }
+            res
+        }
+        found ?? fail .NotFound
+    }
+
+    fn remove(key: str) fails { VaultError } {
+        if VaultLock.is_locked() {
+            fail .NotNow
+        }
+        std.sync.Shared.with_mutex(items) { mut xs =>
+            let next: Vec<(str, str)> = Vec.new<(str, str)>()
+            for pair in xs {
+                if pair.0 != key {
+                    next.push((pair.0.clone(), pair.1.clone()))
+                }
+            }
+            xs = next
+        }
+    }
+}
+
+/// Client token bundle persisted in SecretVault under AEAD SecretKeyRing sealing.
+@derive(Eq, Show, std.Json)
+pub struct TokenBundle {
+    pub access_token: str
+    pub refresh_token: str
+    pub issued_at: i64
+    pub expires_at: i64
+    pub account_id: str
+    pub device_id: str
+}
+
+/// Client authentication state returned by TokenManager.
+@derive(Eq, Show)
+pub enum TokenState {
+    /// Access token is valid and outside the proactive refresh window.
+    Valid { bundle: TokenBundle },
+    /// Access token is near expiry or expired; caller should refresh when online.
+    NeedsRefresh { bundle: TokenBundle },
+    /// Access token expired while offline, but still within offline grace window.
+    OfflineGrace { bundle: TokenBundle },
+    /// Device vault is locked (VaultError.NotNow); session is PRESERVED — retry after unlock.
+    LockedRetryLater,
+    /// No token bundle exists; user is signed out.
+    SignedOut,
+}
+
+/// Host-provided token refresh transport (caps: []).
+pub shareable service TokenRefresher {
+    fn refresh(refresh_token: str, device_id: str) -> TokenBundle fails { auth.core.AuthError }
+}
+
+/// Single-flight refresh coordinator service (prevents concurrent duplicate refresh storms).
+pub shareable service RefreshGate {
+    fn try_acquire(storage_key: str) -> bool
+    fn release(storage_key: str)
+    fn cache_put(storage_key: str, bundle: TokenBundle)
+    fn cache_get(storage_key: str) -> Option<TokenBundle>
+    fn cache_clear(storage_key: str)
+}
+
+pub layer RefreshGate.Memory: RefreshGate {
+    let busy: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new<str>())
+    let cache: std.sync.Shared<std.sync.Mutex<Vec<(str, TokenBundle)>>> = std.sync.Shared.new_mutex(Vec.new<(str, TokenBundle)>())
+
+    fn try_acquire(storage_key: str) -> bool {
+        std.sync.Shared.with_mutex(busy) { mut xs =>
+            for k in xs {
+                if k == storage_key {
+                    return false
+                }
+            }
+            xs.push(storage_key.clone())
+            true
+        }
+    }
+
+    fn release(storage_key: str) {
+        std.sync.Shared.with_mutex(busy) { mut xs =>
+            let next: Vec<str> = Vec.new<str>()
+            for k in xs {
+                if k != storage_key {
+                    next.push(k.clone())
+                }
+            }
+            xs = next
+        }
+    }
+
+    fn cache_put(storage_key: str, bundle: TokenBundle) {
+        std.sync.Shared.with_mutex(cache) { mut xs =>
+            let next: Vec<(str, TokenBundle)> = Vec.new<(str, TokenBundle)>()
+            for pair in xs {
+                if pair.0 != storage_key {
+                    next.push((pair.0.clone(), pair.1.clone()))
+                }
+            }
+            next.push((storage_key.clone(), bundle.clone()))
+            xs = next
+        }
+    }
+
+    fn cache_get(storage_key: str) -> Option<TokenBundle> {
+        std.sync.Shared.with_mutex(cache) { xs =>
+            let found: Option<TokenBundle> = .None
+            for pair in xs {
+                if pair.0 == storage_key {
+                    found = .Some(pair.1.clone())
+                }
+            }
+            found
+        }
+    }
+
+    fn cache_clear(storage_key: str) {
+        std.sync.Shared.with_mutex(cache) { mut xs =>
+            let next: Vec<(str, TokenBundle)> = Vec.new<(str, TokenBundle)>()
+            for pair in xs {
+                if pair.0 != storage_key {
+                    next.push((pair.0.clone(), pair.1.clone()))
+                }
+            }
+            xs = next
+        }
+    }
+}
+
+/// Configuration for client-side TokenManager.
+@derive(Copy, Eq, Show)
+pub struct ClientConfig {
+    /// Proactive refresh margin before expires_at (default 5 minutes = 300s).
+    pub refresh_margin_s: i64 = 300
+    /// Offline grace period after expires_at where local work continues (default 24h = 86400s).
+    pub offline_grace_s: i64 = 86_400
+}
+
+/// Cross-platform client-side TokenManager with SecretKeyRing sealing,
+/// VaultError.NotNow lock survival, offline grace, and single-flight refresh guard.
+pub struct TokenManager {
+    pub storage_key: str
+    pub device_id: str
+    pub ring: auth.core.SecretKeyRing
+    pub config: ClientConfig
+}
+
+pub fn TokenManager.new(
+    storage_key: str,
+    device_id: str,
+    ring: auth.core.SecretKeyRing,
+    config: ClientConfig
+) -> TokenManager {
+    TokenManager {
+        storage_key: storage_key.clone(),
+        device_id: device_id.clone(),
+        ring: ring.clone(),
+        config,
+    }
+}
+
+priv fn bundle_aad(storage_key: str, device_id: str) -> str {
+    "verx-client-tokens|${storage_key}|${device_id}"
+}
+
+/// Seal and persist a TokenBundle into SecretVault.
+pub fn TokenManager.save(m: TokenManager, bundle: TokenBundle) needs { auth.core.Entropy, SecretVault, RefreshGate } fails { auth.core.AuthError } {
+    let json = std.json.encode(bundle.clone())
+    let aad = bundle_aad(m.storage_key, m.device_id)
+    let sealed = m.ring.seal_str(json, aad)?
+    SecretVault.keep(m.storage_key, sealed) catch { ve =>
+        match ve {
+            .NotNow => fail .Unavailable { code: "vault_locked" }
+            .NotFound => fail .Unavailable { code: "vault_not_found" }
+            .Failed { code } => fail .Unavailable { code }
+        }
+    }
+    RefreshGate.cache_put(m.storage_key, bundle)
+}
+
+/// Inspect current token state from SecretVault.
+/// CRITICAL: VaultError.NotNow returns TokenState.LockedRetryLater without clearing cached state!
+pub fn TokenManager.status(m: TokenManager, offline: bool) -> TokenState needs { auth.core.WallClock, SecretVault, RefreshGate } fails { auth.core.AuthError } {
+    let sealed = SecretVault.read(m.storage_key) catch { ve =>
+        match ve {
+            .NotNow => return .LockedRetryLater
+            .NotFound => return .SignedOut
+            .Failed { code } => fail .Unavailable { code }
+        }
+    }
+    let aad = bundle_aad(m.storage_key, m.device_id)
+    let plain = m.ring.open_str(sealed, aad) catch { _ => fail .CryptoError { code: "token_bundle_tampered" } }
+    let bundle = std.json.decode<TokenBundle>(plain) catch { _ => fail .CryptoError { code: "token_bundle_corrupt" } }
+    RefreshGate.cache_put(m.storage_key, bundle.clone())
+
+    let now = auth.core.WallClock.now_s()
+    if now < bundle.expires_at - m.config.refresh_margin_s {
+        return .Valid { bundle }
+    }
+    if offline {
+        if now <= bundle.expires_at + m.config.offline_grace_s {
+            return .OfflineGrace { bundle }
+        }
+        return .NeedsRefresh { bundle }
+    }
+    .NeedsRefresh { bundle }
+}
+
+/// Single-flight refresh coordinator:
+/// - If Valid, returns Valid immediately.
+/// - If Vault is locked (NotNow), returns LockedRetryLater without wiping credentials.
+/// - If NeedsRefresh, acquires single-flight guard via RefreshGate, refreshes once, seals & saves.
+pub fn TokenManager.ensure_fresh(m: TokenManager, offline: bool) -> TokenState needs { auth.core.Entropy, auth.core.WallClock, SecretVault, RefreshGate, TokenRefresher } fails { auth.core.AuthError } {
+    let st = m.status(offline)?
+    match st {
+        .Valid { bundle } => return .Valid { bundle }
+        .OfflineGrace { bundle } => return .OfflineGrace { bundle }
+        .LockedRetryLater => return .LockedRetryLater
+        .SignedOut => return .SignedOut
+        .NeedsRefresh { bundle } => {
+            if offline {
+                return .NeedsRefresh { bundle }
+            }
+            let acquired = RefreshGate.try_acquire(m.storage_key)
+            if !acquired {
+                let latest = RefreshGate.cache_get(m.storage_key)
+                return match latest {
+                    .Some(b) => .Valid { bundle: b }
+                    .None => .NeedsRefresh { bundle }
+                }
+            }
+            let refreshed = TokenRefresher.refresh(bundle.refresh_token, m.device_id) catch { e => {
+                RefreshGate.release(m.storage_key)
+                fail e
+            } }
+            m.save(refreshed.clone()) catch { e => {
+                RefreshGate.release(m.storage_key)
+                fail e
+            } }
+            RefreshGate.release(m.storage_key)
+            .Valid { bundle: refreshed }
+        }
+    }
+}
+
+/// Explicitly sign out and remove stored credentials.
+pub fn TokenManager.sign_out(m: TokenManager) needs { SecretVault, RefreshGate } fails { auth.core.AuthError } {
+    SecretVault.remove(m.storage_key) catch { ve =>
+        match ve {
+            .NotNow => fail .Unavailable { code: "vault_locked" }
+            .NotFound => {}
+            .Failed { code } => fail .Unavailable { code }
+        }
+    }
+    RefreshGate.cache_clear(m.storage_key)
+}
+
+/// Pending loopback / system-browser PKCE authorization request.
+pub struct BrowserPkceStart {
+    pub authorization_url: str
+    pub state: std.Redacted<str>
+    pub code_verifier: std.Redacted<str>
+    pub code_challenge: str
+}
+
+priv fn pct_encode(s: str) -> str {
+    let hex_bytes = std.bytes.of_str("0123456789ABCDEF")
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in raw {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex_bytes[((b >> 4u8) & 0x0Fu8).to_u64()])
+            out.push(hex_bytes[(b & 0x0Fu8).to_u64()])
+        }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+/// Start a system-browser / loopback PKCE S256 login flow.
+pub fn start_browser_pkce(
+    authorize_endpoint: str,
+    client_id: str,
+    redirect_uri: str,
+    scope: str,
+    ttl_s: i64
+) -> BrowserPkceStart needs { auth.core.Entropy, auth.core.NonceStore } fails { auth.core.AuthError } {
+    if !authorize_endpoint.starts_with("https://") {
+        fail .ConfigurationError { code: "https_required" }
+    }
+    if client_id.is_empty() || redirect_uri.is_empty() {
+        fail .InvalidInput { code: "pkce_params" }
+    }
+    let verifier = auth.core.generate_token_32()?
+    let challenge = auth.core.code_challenge_s256(verifier.expose().to_owned())?
+    let state = auth.core.NonceStore.issue("client_pkce_state", "${client_id}|${redirect_uri}", ttl_s)?
+    let url = "${authorize_endpoint}?response_type=code&client_id=${pct_encode(client_id)}&redirect_uri=${pct_encode(redirect_uri)}&scope=${pct_encode(scope)}&state=${pct_encode(state.expose().to_owned())}&code_challenge=${pct_encode(challenge)}&code_challenge_method=S256"
+    BrowserPkceStart {
+        authorization_url: url,
+        state,
+        code_verifier: verifier,
+        code_challenge: challenge,
+    }
+}
+
+/// Verify a loopback / system-browser callback state (consumes one-time state nonce).
+pub fn verify_browser_callback(
+    returned_state: str,
+    client_id: str,
+    redirect_uri: str
+) needs { auth.core.NonceStore } fails { auth.core.AuthError } {
+    let binding = auth.core.NonceStore.consume("client_pkce_state", returned_state)? ?? fail .InvalidCredentials
+    if !auth.core.ct_eq(binding, "${client_id}|${redirect_uri}") {
+        fail .InvalidCredentials
+    }
+}

@@ -1,0 +1,17 @@
+/// example.full_flow — Complete Milestone 2 end-to-end showcase (OTP -> Session -> TOTP -> Passkey -> OIDC -> Client -> SQL -> verx-sync handoff).
+Package {
+    name: "example.full_flow"
+    version: "0.1.0"
+    entry: "main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "auth.core", source: .Workspace }
+        Dep { name: "auth.session", source: .Workspace }
+        Dep { name: "auth.otp", source: .Workspace }
+        Dep { name: "auth.totp", source: .Workspace }
+        Dep { name: "auth.passkey", source: .Workspace }
+        Dep { name: "auth.oidc", source: .Workspace }
+        Dep { name: "auth.client", source: .Workspace }
+        Dep { name: "auth.projection", source: .Workspace }
+    ]
+}

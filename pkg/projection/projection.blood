@@ -1,0 +1,275 @@
+namespace auth.projection
+
+/// Parameter value for parameterized SQL statements (zero string interpolation of user data).
+@derive(Eq, Show)
+pub enum SqlParam {
+    Text(str),
+    Int(i64),
+    Bool(bool),
+    Null,
+}
+
+/// Parameterized SQL statement ready for SQLite or any relational database driver.
+@derive(Eq, Show)
+pub struct SqlStmt {
+    pub sql: str
+    pub params: Vec<SqlParam>
+}
+
+/// Host-provided SQL execution sink (caps: []).
+pub shareable service SqlSink {
+    fn exec(stmt: SqlStmt) fails { auth.core.AuthError }
+    fn exec_batch(stmts: Vec<SqlStmt>) fails { auth.core.AuthError }
+}
+
+/// Pure in-memory SQL sink for testing and inspecting generated statements.
+pub shareable service SqlLog {
+    fn all() -> Vec<SqlStmt>
+    fn count() -> u64
+    fn clear()
+}
+
+pub layer SqlSink.Memory: SqlSink {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<SqlStmt>>> = std.sync.Shared.new_mutex(Vec.new<SqlStmt>())
+
+    fn exec(stmt: SqlStmt) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(log) { mut xs => xs.push(stmt.clone()) }
+    }
+
+    fn exec_batch(stmts: Vec<SqlStmt>) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(log) { mut xs =>
+            for s in stmts {
+                xs.push(s.clone())
+            }
+        }
+    }
+}
+
+pub layer SqlLog.Memory: SqlLog {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<SqlStmt>>> = std.sync.Shared.new_mutex(Vec.new<SqlStmt>())
+
+    fn all() -> Vec<SqlStmt> {
+        std.sync.Shared.with_mutex(log) { xs => xs.clone() }
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(log) { xs => xs.len() }
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex(log) { mut xs => xs = Vec.new<SqlStmt>() }
+    }
+}
+
+/// Plain-SQL schema DDL for all 6 verx-auth tables (SQLite-compatible, idempotent).
+pub fn schema_ddl() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS auth_accounts (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, device TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, fresh_since INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)",
+        "CREATE TABLE IF NOT EXISTS auth_otp_tickets (ticket_hash TEXT PRIMARY KEY, email_mark TEXT NOT NULL, code_hash TEXT NOT NULL, tries_left INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS auth_identities (provider TEXT NOT NULL, subject TEXT NOT NULL, user_id TEXT NOT NULL, email TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (provider, subject))",
+        "CREATE INDEX IF NOT EXISTS idx_auth_identities_user ON auth_identities(user_id)",
+        "CREATE TABLE IF NOT EXISTS auth_passkeys (credential_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, rp_id TEXT NOT NULL, alg INTEGER NOT NULL, public_key_b64 TEXT NOT NULL, sign_count INTEGER NOT NULL, backup_eligible INTEGER NOT NULL, backup_state INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_auth_passkeys_user ON auth_passkeys(user_id)",
+        "CREATE TABLE IF NOT EXISTS auth_totp (user_id TEXT PRIMARY KEY, secret_sealed TEXT NOT NULL, algorithm TEXT NOT NULL, digits INTEGER NOT NULL, step_s INTEGER NOT NULL, last_accepted_step INTEGER, recovery_salt TEXT NOT NULL, recovery_hashes_json TEXT NOT NULL, created_at INTEGER NOT NULL)",
+    ]
+}
+
+/// Execute all schema DDL statements on the active SqlSink.
+pub fn apply_schema() needs { SqlSink } fails { auth.core.AuthError } {
+    let stmts: Vec<SqlStmt> = Vec.new<SqlStmt>()
+    for ddl in schema_ddl() {
+        stmts.push(SqlStmt { sql: ddl.clone(), params: [] })
+    }
+    SqlSink.exec_batch(stmts)?
+}
+
+// --- auth_accounts DML ---
+
+pub fn upsert_account(id: str, email: str, created_at: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "INSERT INTO auth_accounts (id, email, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET email = excluded.email",
+        params: [.Text(id.clone()), .Text(email.clone()), .Int(created_at)],
+    }
+}
+
+pub fn delete_account(id: str) -> SqlStmt {
+    SqlStmt {
+        sql: "DELETE FROM auth_accounts WHERE id = ?1",
+        params: [.Text(id.clone())],
+    }
+}
+
+// --- auth_sessions DML ---
+
+pub fn insert_session(token_hash: str, user_id: str, device: str, created_at: i64, last_seen: i64, fresh_since: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "INSERT INTO auth_sessions (token_hash, user_id, device, created_at, last_seen, fresh_since) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params: [.Text(token_hash.clone()), .Text(user_id.clone()), .Text(device.clone()), .Int(created_at), .Int(last_seen), .Int(fresh_since)],
+    }
+}
+
+pub fn touch_session(token_hash: str, now_s: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "UPDATE auth_sessions SET last_seen = ?1 WHERE token_hash = ?2 AND last_seen < ?1",
+        params: [.Int(now_s), .Text(token_hash.clone())],
+    }
+}
+
+pub fn elevate_session(token_hash: str, now_s: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "UPDATE auth_sessions SET fresh_since = ?1, last_seen = ?1 WHERE token_hash = ?2",
+        params: [.Int(now_s), .Text(token_hash.clone())],
+    }
+}
+
+pub fn delete_session(token_hash: str) -> SqlStmt {
+    SqlStmt {
+        sql: "DELETE FROM auth_sessions WHERE token_hash = ?1",
+        params: [.Text(token_hash.clone())],
+    }
+}
+
+pub fn delete_sessions_for_user(user_id: str) -> SqlStmt {
+    SqlStmt {
+        sql: "DELETE FROM auth_sessions WHERE user_id = ?1",
+        params: [.Text(user_id.clone())],
+    }
+}
+
+pub fn prune_idle_sessions(cutoff_s: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "DELETE FROM auth_sessions WHERE last_seen <= ?1",
+        params: [.Int(cutoff_s)],
+    }
+}
+
+// --- auth_otp_tickets DML ---
+
+pub fn put_otp_ticket(ticket_hash: str, email_mark: str, code_hash: str, tries_left: i64, expires_at: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "INSERT OR REPLACE INTO auth_otp_tickets (ticket_hash, email_mark, code_hash, tries_left, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params: [.Text(ticket_hash.clone()), .Text(email_mark.clone()), .Text(code_hash.clone()), .Int(tries_left), .Int(expires_at)],
+    }
+}
+
+pub fn decrement_otp_tries(ticket_hash: str) -> SqlStmt {
+    SqlStmt {
+        sql: "UPDATE auth_otp_tickets SET tries_left = tries_left - 1 WHERE ticket_hash = ?1 AND tries_left > 0",
+        params: [.Text(ticket_hash.clone())],
+    }
+}
+
+pub fn delete_otp_ticket(ticket_hash: str) -> SqlStmt {
+    SqlStmt {
+        sql: "DELETE FROM auth_otp_tickets WHERE ticket_hash = ?1",
+        params: [.Text(ticket_hash.clone())],
+    }
+}
+
+// --- auth_identities DML ---
+
+pub fn insert_identity(provider: str, subject: str, user_id: str, email: str, created_at: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "INSERT INTO auth_identities (provider, subject, user_id, email, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params: [.Text(provider.clone()), .Text(subject.clone()), .Text(user_id.clone()), .Text(email.clone()), .Int(created_at)],
+    }
+}
+
+pub fn delete_identity(provider: str, subject: str) -> SqlStmt {
+    SqlStmt {
+        sql: "DELETE FROM auth_identities WHERE provider = ?1 AND subject = ?2",
+        params: [.Text(provider.clone()), .Text(subject.clone())],
+    }
+}
+
+// --- auth_passkeys DML ---
+
+pub fn insert_passkey(
+    credential_id: str,
+    user_id: str,
+    rp_id: str,
+    alg: i64,
+    public_key_b64: str,
+    sign_count: i64,
+    backup_eligible: bool,
+    backup_state: bool,
+    created_at: i64
+) -> SqlStmt {
+    SqlStmt {
+        sql: "INSERT INTO auth_passkeys (credential_id, user_id, rp_id, alg, public_key_b64, sign_count, backup_eligible, backup_state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params: [
+            .Text(credential_id.clone()),
+            .Text(user_id.clone()),
+            .Text(rp_id.clone()),
+            .Int(alg),
+            .Text(public_key_b64.clone()),
+            .Int(sign_count),
+            .Bool(backup_eligible),
+            .Bool(backup_state),
+            .Int(created_at),
+        ],
+    }
+}
+
+pub fn update_passkey_sign_count_cas(credential_id: str, expected_old: i64, new_count: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "UPDATE auth_passkeys SET sign_count = ?1 WHERE credential_id = ?2 AND sign_count = ?3",
+        params: [.Int(new_count), .Text(credential_id.clone()), .Int(expected_old)],
+    }
+}
+
+pub fn delete_passkey(credential_id: str) -> SqlStmt {
+    SqlStmt {
+        sql: "DELETE FROM auth_passkeys WHERE credential_id = ?1",
+        params: [.Text(credential_id.clone())],
+    }
+}
+
+// --- auth_totp DML ---
+
+pub fn upsert_totp(
+    user_id: str,
+    secret_sealed: str,
+    algorithm: str,
+    digits: i64,
+    step_s: i64,
+    last_accepted_step: Option<i64>,
+    recovery_salt: str,
+    recovery_hashes_json: str,
+    created_at: i64
+) -> SqlStmt {
+    let step_param: SqlParam = match last_accepted_step {
+        .None => .Null
+        .Some(v) => .Int(v)
+    }
+    SqlStmt {
+        sql: "INSERT OR REPLACE INTO auth_totp (user_id, secret_sealed, algorithm, digits, step_s, last_accepted_step, recovery_salt, recovery_hashes_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params: [
+            .Text(user_id.clone()),
+            .Text(secret_sealed.clone()),
+            .Text(algorithm.clone()),
+            .Int(digits),
+            .Int(step_s),
+            step_param,
+            .Text(recovery_salt.clone()),
+            .Text(recovery_hashes_json.clone()),
+            .Int(created_at),
+        ],
+    }
+}
+
+pub fn update_totp_last_step(user_id: str, new_step: i64) -> SqlStmt {
+    SqlStmt {
+        sql: "UPDATE auth_totp SET last_accepted_step = ?1 WHERE user_id = ?2 AND (last_accepted_step IS NULL OR last_accepted_step < ?1)",
+        params: [.Int(new_step), .Text(user_id.clone())],
+    }
+}
+
+pub fn delete_totp(user_id: str) -> SqlStmt {
+    SqlStmt {
+        sql: "DELETE FROM auth_totp WHERE user_id = ?1",
+        params: [.Text(user_id.clone())],
+    }
+}

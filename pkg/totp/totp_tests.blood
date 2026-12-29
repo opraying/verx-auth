@@ -1,0 +1,88 @@
+namespace auth.totp
+
+test "RFC 4226 Appendix D HOTP test vectors (SHA1, 6 digits)" {
+    let secret = std.bytes.of_str("12345678901234567890")
+    let expected: [str; 10] = [
+        "755224", "287082", "359152", "969429", "338314",
+        "254676", "287922", "162583", "399871", "520489",
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let got = hotp(secret.view_of(), i, .Sha1, 6u8)?
+        assert(got == expected[i])
+        i = i + 1u64
+    }
+}
+
+test "RFC 6238 Appendix B TOTP test vectors (SHA1, SHA256, SHA512, 8 digits)" {
+    let s1 = std.bytes.of_str("12345678901234567890")
+    let s256 = std.bytes.of_str("12345678901234567890123456789012")
+    let s512 = std.bytes.of_str("1234567890123456789012345678901234567890123456789012345678901234")
+
+    let c1 = TotpConfig { algorithm: .Sha1, digits: 8u8, step_s: 30, skew: 0 }
+    let c256 = TotpConfig { algorithm: .Sha256, digits: 8u8, step_s: 30, skew: 0 }
+    let c512 = TotpConfig { algorithm: .Sha512, digits: 8u8, step_s: 30, skew: 0 }
+
+    // t = 59
+    assert(totp_at(s1.view_of(), 59, c1)? == "94287082")
+    assert(totp_at(s256.view_of(), 59, c256)? == "46119246")
+    assert(totp_at(s512.view_of(), 59, c512)? == "90693936")
+
+    // t = 1111111109
+    assert(totp_at(s1.view_of(), 1111111109, c1)? == "07081804")
+    assert(totp_at(s256.view_of(), 1111111109, c256)? == "68084774")
+    assert(totp_at(s512.view_of(), 1111111109, c512)? == "25091201")
+
+    // t = 1234567890
+    assert(totp_at(s1.view_of(), 1234567890, c1)? == "89005924")
+    assert(totp_at(s256.view_of(), 1234567890, c256)? == "91819424")
+    assert(totp_at(s512.view_of(), 1234567890, c512)? == "93441116")
+
+    // t = 20000000000
+    assert(totp_at(s1.view_of(), 20000000000, c1)? == "65353130")
+    assert(totp_at(s256.view_of(), 20000000000, c256)? == "77737706")
+    assert(totp_at(s512.view_of(), 20000000000, c512)? == "47863826")
+}
+
+test "otpauth URI encoding + enroll + replay protection + single-use recovery code" {
+    let key = auth.core.parse_key_hex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")?
+    let ring = auth.core.SecretKeyRing.new("k1", key)?
+
+    provide { auth.core.Entropy.Deterministic(42u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, TotpStore.Memory } {
+            let cfg = TotpConfig {}
+            let enrolled = enroll("usr_1", "Verx Studio", "alice+dev@example.com", ring, cfg, 4u64)?
+            assert(enrolled.uri.starts_with("otpauth://totp/Verx%20Studio:alice%2Bdev%40example.com?secret="))
+            assert(enrolled.uri.contains("&issuer=Verx%20Studio&algorithm=SHA1&digits=6&period=30"))
+            assert(enrolled.recovery_codes.len() == 4u64)
+
+            let secret = auth.core.base32_decode(enrolled.secret_base32)?
+            let code0 = totp_at(secret.view_of(), 1_700_000_000, cfg)?
+
+            // First verification succeeds
+            let step0 = verify_enrolled("usr_1", code0, ring, 1)?
+            assert(step0 == 1_700_000_000 / 30)
+
+            // Same-window replay MUST be rejected
+            let replayed = false
+            let _ = verify_enrolled("usr_1", code0, ring, 1) catch { e => {
+                replayed = e == .InvalidCredentials
+                -1i64
+            } }
+            assert(replayed)
+
+            // Advance to next step (30s) -> new code succeeds
+            auth.core.TestClock.advance(30)
+            let code1 = totp_at(secret.view_of(), 1_700_000_030, cfg)?
+            let step1 = verify_enrolled("usr_1", code1, ring, 1)?
+            assert(step1 == step0 + 1)
+
+            // Recovery code works once (case/dash insensitive) and fails on replay
+            let rc = enrolled.recovery_codes[0].clone()
+            verify_recovery_code("usr_1", rc)?
+            let rc_replayed = false
+            verify_recovery_code("usr_1", rc) catch { e => { rc_replayed = e == .InvalidCredentials } }
+            assert(rc_replayed)
+        }
+    }
+}

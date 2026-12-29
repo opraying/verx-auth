@@ -1,0 +1,9 @@
+/// auth.totp — Pure-Blood RFC 4226 HOTP, RFC 6238 TOTP, replay protection & recovery codes (caps: []).
+Package {
+    name: "auth.totp"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core", source: .Workspace }
+    ]
+}

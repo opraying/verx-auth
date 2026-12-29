@@ -1,0 +1,286 @@
+namespace auth.oidc
+
+pub const DEFAULT_JWKS_MIN_TTL_S: i64 = 60
+pub const DEFAULT_JWKS_MAX_TTL_S: i64 = 86_400
+pub const DEFAULT_JWKS_MIN_REFRESH_INTERVAL_S: i64 = 10
+
+/// Supported NIST curves for JWK kty="EC".
+@derive(Copy, Eq, Show)
+pub enum EcCurve {
+    P256,
+    P384,
+}
+
+/// Validated public key material from a JWK (RFC 7517).
+@derive(Eq, Show)
+pub enum JwkKeyMaterial {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    Ec { curve: EcCurve, x: Vec<u8>, y: Vec<u8> },
+    OkpEd25519 { x: [u8; 32] },
+}
+
+/// Parsed JSON Web Key (RFC 7517 §4).
+@derive(Eq, Show)
+pub struct Jwk {
+    pub kid: Option<str>
+    pub key_use: Option<str>
+    pub alg: Option<str>
+    pub material: JwkKeyMaterial
+}
+
+/// Parsed JSON Web Key Set (RFC 7517 §5).
+@derive(Eq, Show)
+pub struct Jwks {
+    pub keys: Vec<Jwk>
+}
+
+priv fn copy_32_bytes(v: Vec<u8>) -> [u8; 32] fails { auth.core.AuthError } {
+    if v.len() != 32u64 {
+        fail .InvalidInput { code: "jwk_okp_len" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = v[i]
+        i = i + 1u64
+    }
+    out
+}
+
+/// Parse a JWKS JSON document into validated RSA/EC/OKP keys.
+/// Keys with unsupported kty/crv or non-signing use ("enc") are skipped cleanly.
+pub fn parse_jwks(raw: [u8]) -> Jwks fails { auth.core.AuthError } {
+    let root = std.json.Cursor.new(raw)
+    let keys_cur = root.field("keys") catch { _ => fail .InvalidInput { code: "jwks_missing_keys" } }
+    let mut_cur = keys_cur
+    let parsed: Vec<Jwk> = Vec.new<Jwk>()
+    while true {
+        let elem_opt = mut_cur.next_elem() catch { _ => fail .InvalidInput { code: "jwks_keys_array" } }
+        let elem = match elem_opt {
+            .None => break
+            .Some(c) => c
+        }
+        let kty = elem.opt_str("kty") catch { _ => .None } ?? ""
+        let key_use = elem.opt_str("use") catch { _ => .None }
+        if key_use == .Some("enc") {
+            continue
+        }
+        let kid = elem.opt_str("kid") catch { _ => .None }
+        let alg = elem.opt_str("alg") catch { _ => .None }
+
+        if kty == "RSA" {
+            let n_b64 = elem.opt_str("n") catch { _ => .None } ?? ""
+            let e_b64 = elem.opt_str("e") catch { _ => .None } ?? ""
+            if !n_b64.is_empty() && !e_b64.is_empty() {
+                let n = auth.core.b64url_decode(n_b64) catch { _ => Vec.new<u8>() }
+                let e = auth.core.b64url_decode(e_b64) catch { _ => Vec.new<u8>() }
+                if n.len() >= 256u64 && !e.is_empty() {
+                    parsed.push(Jwk { kid, key_use, alg, material: .Rsa { n, e } })
+                }
+            }
+        } else if kty == "EC" {
+            let crv = elem.opt_str("crv") catch { _ => .None } ?? ""
+            let x_b64 = elem.opt_str("x") catch { _ => .None } ?? ""
+            let y_b64 = elem.opt_str("y") catch { _ => .None } ?? ""
+            let curve_opt: Option<(EcCurve, u64)> = if crv == "P-256" {
+                .Some((.P256, 32u64))
+            } else if crv == "P-384" {
+                .Some((.P384, 48u64))
+            } else {
+                .None
+            }
+            match curve_opt {
+                .Some((curve, clen)) => {
+                    let x = auth.core.b64url_decode(x_b64) catch { _ => Vec.new<u8>() }
+                    let y = auth.core.b64url_decode(y_b64) catch { _ => Vec.new<u8>() }
+                    if x.len() == clen && y.len() == clen {
+                        parsed.push(Jwk { kid, key_use, alg, material: .Ec { curve, x, y } })
+                    }
+                }
+                .None => {}
+            }
+        } else if kty == "OKP" {
+            let crv = elem.opt_str("crv") catch { _ => .None } ?? ""
+            let x_b64 = elem.opt_str("x") catch { _ => .None } ?? ""
+            if crv == "Ed25519" && !x_b64.is_empty() {
+                let xb = auth.core.b64url_decode(x_b64) catch { _ => Vec.new<u8>() }
+                if xb.len() == 32u64 {
+                    let x32 = copy_32_bytes(xb)?
+                    parsed.push(Jwk { kid, key_use, alg, material: .OkpEd25519 { x: x32 } })
+                }
+            }
+        }
+    }
+    Jwks { keys: parsed }
+}
+
+/// Parsed Cache-Control directives relevant to JWKS TTL.
+@derive(Copy, Eq, Show)
+pub struct CacheDirectives {
+    pub no_store: bool = false
+    pub no_cache: bool = false
+    pub max_age: Option<i64> = .None
+    pub s_maxage: Option<i64> = .None
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) catch { _ => s.clone() }
+}
+
+/// Parse an HTTP Cache-Control header into directives.
+pub fn parse_cache_control(header: str) -> CacheDirectives {
+    let res = CacheDirectives {}
+    for part in header.split(",") {
+        let trimmed = ascii_lower(part.trim())
+        if trimmed == "no-store" {
+            res.no_store = true
+        } else if trimmed == "no-cache" || trimmed.starts_with("no-cache=") {
+            res.no_cache = true
+        } else if trimmed.starts_with("s-maxage=") {
+            let v = std.num.parse_i64(trimmed[9..trimmed.len()].clone()) ?? -1
+            if v >= 0 { res.s_maxage = .Some(v) }
+        } else if trimmed.starts_with("max-age=") {
+            let v = std.num.parse_i64(trimmed[8..trimmed.len()].clone()) ?? -1
+            if v >= 0 { res.max_age = .Some(v) }
+        }
+    }
+    res
+}
+
+/// Compute clamped JWKS cache TTL in seconds from Cache-Control header.
+/// Returns 0 when no-store or no-cache is present.
+pub fn compute_jwks_ttl(cache_control: str, min_ttl_s: i64, max_ttl_s: i64) -> i64 {
+    let d = parse_cache_control(cache_control)
+    if d.no_store || d.no_cache {
+        return 0
+    }
+    let raw = match d.s_maxage {
+        .Some(v) => v
+        .None => match d.max_age {
+            .Some(v) => v
+            .None => min_ttl_s
+        }
+    }
+    if raw < min_ttl_s {
+        min_ttl_s
+    } else if raw > max_ttl_s {
+        max_ttl_s
+    } else {
+        raw
+    }
+}
+
+/// Cached JWKS entry per issuer.
+@derive(Eq, Show)
+pub struct JwksCacheEntry {
+    pub issuer: str
+    pub jwks: Jwks
+    pub expires_at: i64
+    pub last_refresh_at: i64
+}
+
+/// Host-provided JWKS cache service with TTL & anti-stampede refresh rate limiting (caps: []).
+pub shareable service JwksCache {
+    fn put(issuer: str, jwks: Jwks, cache_control: str, min_ttl_s: i64, max_ttl_s: i64)
+    fn find_key(issuer: str, kid: str) -> Option<Jwk>
+    /// Returns true if an unknown-kid forced refresh is permitted (not within min_interval_s).
+    /// When true, records the refresh timestamp to prevent stampedes.
+    fn allow_unknown_kid_refresh(issuer: str, min_interval_s: i64) -> bool
+}
+
+pub layer JwksCache.Memory: JwksCache needs { auth.core.WallClock } {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<JwksCacheEntry>>> = std.sync.Shared.new_mutex(Vec.new<JwksCacheEntry>())
+
+    fn put(issuer: str, jwks: Jwks, cache_control: str, min_ttl_s: i64, max_ttl_s: i64) {
+        let now = auth.core.WallClock.now_s()
+        let ttl = compute_jwks_ttl(cache_control, min_ttl_s, max_ttl_s)
+        std.sync.Shared.with_mutex(entries) { mut xs =>
+            let next: Vec<JwksCacheEntry> = Vec.new<JwksCacheEntry>()
+            for e in xs {
+                if e.issuer != issuer {
+                    next.push(e.clone())
+                }
+            }
+            if ttl > 0 {
+                next.push(JwksCacheEntry {
+                    issuer: issuer.clone(),
+                    jwks: jwks.clone(),
+                    expires_at: now + ttl,
+                    last_refresh_at: now,
+                })
+            } else {
+                // Preserve last_refresh_at sentinel so no-store/no-cache does not bypass anti-stampede cooldown
+                next.push(JwksCacheEntry {
+                    issuer: issuer.clone(),
+                    jwks: Jwks { keys: [] },
+                    expires_at: 0,
+                    last_refresh_at: now,
+                })
+            }
+            xs = next
+        }
+    }
+
+    fn find_key(issuer: str, kid: str) -> Option<Jwk> {
+        let now = auth.core.WallClock.now_s()
+        std.sync.Shared.with_mutex(entries) { xs =>
+            let found: Option<Jwk> = .None
+            for e in xs {
+                if e.issuer == issuer && e.expires_at > now {
+                    for k in e.jwks.keys {
+                        if k.kid == .Some(kid.clone()) && found is .None {
+                            found = .Some(k.clone())
+                        }
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    fn allow_unknown_kid_refresh(issuer: str, min_interval_s: i64) -> bool {
+        let now = auth.core.WallClock.now_s()
+        std.sync.Shared.with_mutex(entries) { mut xs =>
+            let allowed = true
+            let seen = false
+            let next: Vec<JwksCacheEntry> = Vec.new<JwksCacheEntry>()
+            for e in xs {
+                if e.issuer == issuer {
+                    seen = true
+                    if now - e.last_refresh_at < min_interval_s {
+                        allowed = false
+                        next.push(e.clone())
+                    } else {
+                        next.push(JwksCacheEntry {
+                            issuer: e.issuer.clone(),
+                            jwks: e.jwks.clone(),
+                            expires_at: e.expires_at,
+                            last_refresh_at: now,
+                        })
+                    }
+                } else {
+                    next.push(e.clone())
+                }
+            }
+            if !seen {
+                next.push(JwksCacheEntry {
+                    issuer: issuer.clone(),
+                    jwks: Jwks { keys: [] },
+                    expires_at: 0,
+                    last_refresh_at: now,
+                })
+            }
+            xs = next
+            allowed
+        }
+    }
+}
