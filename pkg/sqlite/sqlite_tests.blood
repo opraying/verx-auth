@@ -475,3 +475,149 @@ test "sqlite_oauth_prune_expired_persists_across_reopen" {
     }
 }
 }
+
+test "sqlite_oauth_grants_and_unified_gc_across_reopen" {
+provide { std.sys.Host } {
+    let db_path = "/tmp/verx-auth-sqlite-grants-gc-test.db"
+    let _ = try std.sys.Fs.remove(db_path)
+
+    let seed = std.crypto.sha256(std.bytes.of_str("sqlite-grants-gc-seed").view_of())
+    let key = auth.oauth_server.IdpSigningKey.from_seed("kid_grants_gc", seed) catch { _ => { assert(false); return } }
+    let cfg = auth.oauth_server.OAuthServerConfig {
+        issuer: "https://auth.studio.dev",
+        key_ring: auth.oauth_server.IdpKeyRing.new(key),
+        auth_code_ttl_s: 60,
+        access_token_ttl_s: 120,
+        refresh_token_ttl_s: 300,
+        device_code_ttl_s: 60,
+    }
+    let at_tok = ""
+    let rt_tok = ""
+    let cid = ""
+
+    provide {
+        auth.core.TestClock.Memory(1_700_000_000),
+        auth.core.Entropy.Deterministic(9921u64),
+    } {
+        // Phase 1: populate all 6 GC tables + verify list_user_grants & revoke_user_grant
+        let r1: Result<(), bsqlite.Error> = try {
+            provide {
+                auth.core.WallClock.FromTestClock,
+                SqliteDb.Open(db_path),
+            } {
+                provide {
+                    SessionStoreSqlite,
+                    AccountStoreSqlite,
+                    OtpStoreSqlite,
+                    NonceStoreSqlite,
+                    OAuthStoreSqlite,
+                } {
+                    let acct = auth.otp.AccountStore.create_email_account("usr_gc2", "gc2@studio.dev", 1_700_000_000) catch { _ => { assert(false); return } }
+                    // Old session that will be idle/expired after advance
+                    let _ = auth.session.start(acct.user_id.clone(), "old-dev", "", auth.session.SessionRules {}) catch { _ => { assert(false); return } }
+                    // OTP ticket that will expire
+                    auth.otp.OtpStore.put_challenge(auth.otp.OtpChallenge {
+                        ticket_hash: "tkt_hash_gc2",
+                        email: "mark_gc2",
+                        code_digest: "code_hash_gc2",
+                        tries_left: 3,
+                        expires_at: 1_700_000_060,
+                    }, "", 1_700_000_000, 60) catch { _ => { assert(false); return } }
+                    // Nonce that will expire
+                    let _ = auth.core.NonceStore.issue("oidc_state", "bind_gc2", 60) catch { _ => { assert(false); return } }
+
+                    // Register OAuth client, grant consent, issue vxat_ & vxrt_
+                    let reg = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                        org_id: "org_studio",
+                        name: "SQLite Grants CLI",
+                        kind: .Public,
+                        redirect_uris: ["http://127.0.0.1/cb"],
+                        allow_loopback_redirect: true,
+                        allowed_grants: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
+                        allowed_scopes: ["openid", "email", "offline_access"],
+                        first_party: false,
+                    }) catch { _ => { assert(false); return } }
+                    cid = reg.client.client_id.clone()
+
+                    let verifier = "sqlite_grants_gc_verifier_0123456789abcdefghijklmnopqrs"
+                    let challenge = auth.core.code_challenge_s256(verifier.clone()) catch { _ => { assert(false); return } }
+                    let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                        client_id: cid.clone(),
+                        redirect_uri: "http://127.0.0.1:49111/cb",
+                        response_type: "code",
+                        scope: "openid email offline_access",
+                        code_challenge: challenge.clone(),
+                        code_challenge_method: "S256",
+                    }, acct.user_id.clone(), cfg.clone()) catch { _ => { assert(false); return } }
+                    let vreq = match dec { .Approved(r) => r, .NeedsConsent(r) => r }
+                    let g = auth.oauth_server.approve_authorization(vreq, acct.user_id.clone(), acct.email.clone(), 1_700_000_000, false, cfg.clone()) catch { _ => { assert(false); return } }
+                    let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                        client_id: cid.clone(),
+                        code: g.code,
+                        redirect_uri: "http://127.0.0.1:49111/cb",
+                        code_verifier: verifier,
+                    }, cfg.clone()) catch { _ => { assert(false); return } }
+                    at_tok = tok.access_token
+                    rt_tok = tok.refresh_token ?? ""
+
+                    // Also create an unconsumed device code so oauth_device_codes has a row to GC
+                    let _ = auth.oauth_server.start_device_authorization(cid.clone(), "openid", "https://auth.studio.dev/device", cfg.clone()) catch { _ => { assert(false); return } }
+
+                    // List user grants before revoke
+                    let grants = auth.oauth_server.list_user_grants(acct.user_id.clone()) catch { _ => { assert(false); return } }
+                    assert(grants.len() == 1u64)
+                    assert(grants[0].client_id == cid)
+                    assert(grants[0].client_name == "SQLite Grants CLI")
+                    assert(grants[0].active_tokens == 2u64)
+
+                    // Revoke user grant atomically
+                    let revoked = auth.oauth_server.revoke_user_grant(acct.user_id.clone(), cid.clone()) catch { _ => { assert(false); return } }
+                    assert(revoked == 2u64)
+                    let grants_after = auth.oauth_server.list_user_grants(acct.user_id) catch { _ => { assert(false); return } }
+                    assert(grants_after.is_empty())
+                }
+            }
+        }
+        assert(r1.is_ok())
+
+        // Phase 2: reopen disk DB, verify revocation persisted, and run prune_all_expired across all 6 tables
+        auth.core.TestClock.advance(500)
+        let r2: Result<(), bsqlite.Error> = try {
+            provide {
+                auth.core.WallClock.FromTestClock,
+                SqliteDb.Open(db_path),
+            } {
+                provide {
+                    SessionStoreSqlite,
+                    OAuthStoreSqlite,
+                } {
+                    let i_at = auth.oauth_server.introspect_token(at_tok.clone()) catch { _ => { assert(false); return } }
+                    assert(!i_at.active)
+                    let i_rt = auth.oauth_server.introspect_token(rt_tok.clone()) catch { _ => { assert(false); return } }
+                    assert(!i_rt.active)
+                    let grants = auth.oauth_server.list_user_grants("usr_gc2") catch { _ => { assert(false); return } }
+                    assert(grants.is_empty())
+
+                    // Unified GC across all 6 tables
+                    let rep = prune_all_expired(1_700_000_500, 1_700_000_100, 1_700_000_100) catch { _ => { assert(false); return } }
+                    assert(rep.sessions == 1u64)
+                    assert(rep.otp_tickets == 1u64)
+                    assert(rep.nonces == 1u64)
+                    assert(rep.oauth_auth_codes == 1u64)
+                    assert(rep.oauth_device_codes == 1u64)
+                    assert(rep.oauth_tokens == 2u64)
+                    assert(rep.total == 7u64)
+
+                    // Second GC is a no-op
+                    let rep2 = prune_all_expired(1_700_000_500, 1_700_000_100, 1_700_000_100) catch { _ => { assert(false); return } }
+                    assert(rep2.total == 0u64)
+                }
+            }
+        }
+        assert(r2.is_ok())
+
+        let _ = try std.sys.Fs.remove(db_path)
+    }
+}
+
+}

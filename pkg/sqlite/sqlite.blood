@@ -1207,6 +1207,93 @@ pub layer OAuthStoreSqlite: auth.oauth_server.OAuthStore needs { SqliteDb } {
         if n < 0 { fail .ServerError { detail: "sqlite_oauth_revoke_family" } }
     }
 
+    fn list_user_grants(user_id: str, now_s: i64) -> Vec<auth.oauth_server.UserOAuthGrant> fails { auth.oauth_server.OAuthError } {
+        let out: Vec<auth.oauth_server.UserOAuthGrant> = Vec.new<auth.oauth_server.UserOAuthGrant>()
+        let seen: Vec<str> = Vec.new<str>()
+        let rs = match SqliteDb.query_params(
+            "SELECT c.client_id, COALESCE(cl.name, c.client_id), c.scopes_text, c.granted_at, (SELECT COUNT(*) FROM oauth_tokens t WHERE t.user_id = c.user_id AND t.client_id = c.client_id AND t.revoked_at IS NULL AND t.rotated_at IS NULL AND t.expires_at > ?2) FROM oauth_consents c LEFT JOIN oauth_clients cl ON cl.client_id = c.client_id WHERE c.user_id = ?1 ORDER BY c.granted_at DESC",
+            [val_text(user_id.clone()), .Int(now_s)]
+        ) {
+            .Some(r) => r
+            .None => fail .ServerError { detail: "sqlite_oauth_list_user_grants" }
+        }
+        let i: u64 = 0u64
+        while i < rs.len() {
+            let cid = cell_str(rs, i, 0u64)
+            seen.push(cid.clone())
+            out.push(auth.oauth_server.UserOAuthGrant {
+                client_id: cid,
+                client_name: cell_str(rs, i, 1u64),
+                scopes: auth.oauth_server.parse_scopes(cell_str(rs, i, 2u64)),
+                granted_at: cell_i64(rs, i, 3u64),
+                active_tokens: cell_i64(rs, i, 4u64).to_u64(),
+            })
+            i = i + 1u64
+        }
+        let rs2 = match SqliteDb.query_params(
+            "SELECT t.client_id, COALESCE(cl.name, t.client_id), MIN(t.issued_at), COUNT(*), GROUP_CONCAT(t.scopes_text, ' ') FROM oauth_tokens t LEFT JOIN oauth_clients cl ON cl.client_id = t.client_id WHERE t.user_id = ?1 AND t.revoked_at IS NULL AND t.rotated_at IS NULL AND t.expires_at > ?2 GROUP BY t.client_id ORDER BY MIN(t.issued_at) DESC",
+            [val_text(user_id), .Int(now_s)]
+        ) {
+            .Some(r) => r
+            .None => fail .ServerError { detail: "sqlite_oauth_list_token_grants" }
+        }
+        let j: u64 = 0u64
+        while j < rs2.len() {
+            let cid = cell_str(rs2, j, 0u64)
+            let already = false
+            for s_id in seen {
+                if s_id == cid { already = true; break }
+            }
+            if !already {
+                let raw_scopes = auth.oauth_server.parse_scopes(cell_str(rs2, j, 4u64))
+                let dedup: Vec<str> = Vec.new<str>()
+                for sc in raw_scopes {
+                    let has = false
+                    for ex in dedup {
+                        if ex == sc { has = true; break }
+                    }
+                    if !has { dedup.push(sc.clone()) }
+                }
+                out.push(auth.oauth_server.UserOAuthGrant {
+                    client_id: cid,
+                    client_name: cell_str(rs2, j, 1u64),
+                    scopes: dedup,
+                    granted_at: cell_i64(rs2, j, 2u64),
+                    active_tokens: cell_i64(rs2, j, 3u64).to_u64(),
+                })
+            }
+            j = j + 1u64
+        }
+        out
+    }
+
+    fn revoke_user_grant(user_id: str, client_id: str, now_s: i64) -> u64 fails { auth.oauth_server.OAuthError } {
+        if !SqliteDb.exec("BEGIN IMMEDIATE") {
+            fail .ServerError { detail: "sqlite_oauth_revoke_grant_begin" }
+        }
+        let n_del = SqliteDb.exec_params(
+            "DELETE FROM oauth_consents WHERE user_id = ?1 AND client_id = ?2",
+            [val_text(user_id.clone()), val_text(client_id.clone())]
+        )
+        if n_del < 0 {
+            let _ = SqliteDb.exec("ROLLBACK")
+            fail .ServerError { detail: "sqlite_oauth_revoke_grant_consent" }
+        }
+        let n_rev = SqliteDb.exec_params(
+            "UPDATE oauth_tokens SET revoked_at = ?1 WHERE user_id = ?2 AND client_id = ?3 AND revoked_at IS NULL",
+            [.Int(now_s), val_text(user_id), val_text(client_id)]
+        )
+        if n_rev < 0 {
+            let _ = SqliteDb.exec("ROLLBACK")
+            fail .ServerError { detail: "sqlite_oauth_revoke_grant_tokens" }
+        }
+        if !SqliteDb.exec("COMMIT") {
+            let _ = SqliteDb.exec("ROLLBACK")
+            fail .ServerError { detail: "sqlite_oauth_revoke_grant_commit" }
+        }
+        n_rev.to_u64()
+    }
+
     fn prune_expired(now_s: i64) -> u64 fails { auth.oauth_server.OAuthError } {
         let n1 = SqliteDb.exec_params(
             "DELETE FROM oauth_auth_codes WHERE expires_at <= ?1",
@@ -1224,5 +1311,76 @@ pub layer OAuthStoreSqlite: auth.oauth_server.OAuthStore needs { SqliteDb } {
         )
         if n3 < 0 { fail .ServerError { detail: "sqlite_oauth_prune_tokens" } }
         (n1 + n2 + n3).to_u64()
+    }
+}
+
+/// Summary of rows purged by unified SQLite garbage collection.
+@derive(Eq, Show)
+pub struct PruneReport {
+    pub sessions: u64
+    pub otp_tickets: u64
+    pub nonces: u64
+    pub oauth_auth_codes: u64
+    pub oauth_device_codes: u64
+    pub oauth_tokens: u64
+    pub total: u64
+}
+
+/// Purge expired rows across all auth and OAuth SQLite tables in one call.
+pub fn prune_all_expired(
+    now_s: i64,
+    session_idle_before: i64,
+    session_longest_before: i64,
+) -> PruneReport needs { SqliteDb } fails { auth.core.AuthError } {
+    let n_sess = SqliteDb.exec_params(
+        "DELETE FROM auth_sessions WHERE last_seen <= ?1 OR created_at <= ?2",
+        [.Int(session_idle_before), .Int(session_longest_before)]
+    )
+    if n_sess < 0 { fail .Unavailable { code: "sqlite_gc_sessions" } }
+
+    let n_otp = SqliteDb.exec_params(
+        "DELETE FROM auth_otp_tickets WHERE expires_at <= ?1",
+        [.Int(now_s)]
+    )
+    if n_otp < 0 { fail .Unavailable { code: "sqlite_gc_otp_tickets" } }
+
+    let n_nonce = SqliteDb.exec_params(
+        "DELETE FROM auth_nonces WHERE expires_at <= ?1",
+        [.Int(now_s)]
+    )
+    if n_nonce < 0 { fail .Unavailable { code: "sqlite_gc_nonces" } }
+
+    let n_codes = SqliteDb.exec_params(
+        "DELETE FROM oauth_auth_codes WHERE expires_at <= ?1",
+        [.Int(now_s)]
+    )
+    if n_codes < 0 { fail .Unavailable { code: "sqlite_gc_oauth_auth_codes" } }
+
+    let n_dev = SqliteDb.exec_params(
+        "DELETE FROM oauth_device_codes WHERE expires_at <= ?1",
+        [.Int(now_s)]
+    )
+    if n_dev < 0 { fail .Unavailable { code: "sqlite_gc_oauth_device_codes" } }
+
+    let n_tok = SqliteDb.exec_params(
+        "DELETE FROM oauth_tokens WHERE expires_at <= ?1",
+        [.Int(now_s)]
+    )
+    if n_tok < 0 { fail .Unavailable { code: "sqlite_gc_oauth_tokens" } }
+
+    let sessions = n_sess.to_u64()
+    let otp_tickets = n_otp.to_u64()
+    let nonces = n_nonce.to_u64()
+    let oauth_auth_codes = n_codes.to_u64()
+    let oauth_device_codes = n_dev.to_u64()
+    let oauth_tokens = n_tok.to_u64()
+    PruneReport {
+        sessions,
+        otp_tickets,
+        nonces,
+        oauth_auth_codes,
+        oauth_device_codes,
+        oauth_tokens,
+        total: sessions + otp_tickets + nonces + oauth_auth_codes + oauth_device_codes + oauth_tokens,
     }
 }

@@ -13,6 +13,8 @@ pub fn register_oauth_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(.Post, "/oauth/revoke", 67u32)?
     b.add(.Post, "/oauth/introspect", 68u32)?
     b.add(.Get, "/oauth/userinfo", 69u32)?
+    b.add(.Get, "/oauth/grants", 70u32)?
+    b.add(.Delete, "/oauth/grants/{clientId}", 71u32)?
 }
 
 /// Register all verx-auth routes including OAuth 2.1 / OIDC Provider endpoints.
@@ -487,6 +489,58 @@ priv fn handle_oauth_userinfo(req: http.Request) -> http.Response needs {
     oauth_json_response(200u16, out.finish())
 }
 
+priv fn handle_oauth_list_grants(
+    req: http.Request,
+    cfg: AuthApiConfig,
+) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.session.SessionStore,
+    auth.core.WallClock,
+} {
+    let active = authenticate_http_request(req, cfg) catch { e => return error_response(e) }
+    let grants = auth.oauth_server.list_user_grants(active.session.user_id) catch { e => return oauth_error_response(e) }
+    let out = std.text.Builder.new()
+    out.push_str("{\"grants\":[")
+    let i: u64 = 0u64
+    while i < grants.len() {
+        if i > 0u64 { out.push_str(",") }
+        let g = grants[i].clone()
+        out.push_str("{\"client_id\":")
+        out.push_str(q(g.client_id))
+        out.push_str(",\"client_name\":")
+        out.push_str(q(g.client_name))
+        out.push_str(",\"scopes\":[")
+        let j: u64 = 0u64
+        while j < g.scopes.len() {
+            if j > 0u64 { out.push_str(",") }
+            out.push_str(q(g.scopes[j].clone()))
+            j = j + 1u64
+        }
+        out.push_str("],\"granted_at\":")
+        out.push_str("${g.granted_at}")
+        out.push_str(",\"active_tokens\":")
+        out.push_str("${g.active_tokens}")
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    oauth_json_response(200u16, out.finish())
+}
+
+priv fn handle_oauth_revoke_grant(
+    req: http.Request,
+    cfg: AuthApiConfig,
+    client_id: str,
+) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.session.SessionStore,
+    auth.core.WallClock,
+} {
+    let active = authenticate_http_request(req, cfg) catch { e => return error_response(e) }
+    let revoked = auth.oauth_server.revoke_user_grant(active.session.user_id, client_id.clone()) catch { e => return oauth_error_response(e) }
+    oauth_json_response(200u16, "{\"ok\":true,\"client_id\":${q(client_id)},\"revoked_tokens\":${revoked}}")
+}
+
 /// Dispatch OAuth 2.1 / OIDC Provider HTTP endpoints (/.well-known/* and /oauth/*).
 pub fn handle_oauth_http_request(cfg: AuthApiConfig, mut req: http.Request) -> http.Response needs {
     auth.oauth_server.OAuthStore,
@@ -537,6 +591,13 @@ pub fn handle_oauth_http_request(cfg: AuthApiConfig, mut req: http.Request) -> h
     }
     if method == "GET" && path == "/oauth/userinfo" {
         return handle_oauth_userinfo(req)
+    }
+    if method == "GET" && path == "/oauth/grants" {
+        return handle_oauth_list_grants(req, cfg)
+    }
+    let segs = split_segments(path)
+    if method == "DELETE" && segs.len() == 3u64 && segs[0] == "oauth" && segs[1] == "grants" && !segs[2].is_empty() {
+        return handle_oauth_revoke_grant(req, cfg, form_urldecode(segs[2].clone()))
     }
     oauth_json_response(404u16, "{\"error\":\"not_found\"}")
 }
