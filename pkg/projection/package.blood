@@ -1,0 +1,9 @@
+/// auth.projection — Plain-SQL DDL & parameterized DML builders for verx-auth (caps: []).
+Package {
+    name: "auth.projection"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core", source: .Workspace }
+    ]
+}

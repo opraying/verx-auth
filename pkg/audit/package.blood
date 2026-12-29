@@ -4,8 +4,13 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "auth.core", source: .Path { path: "../core" } }
-        Dep { name: "auth.session", source: .Path { path: "../session" } }
-        Dep { name: "auth.otp", source: .Path { path: "../otp" } }
+        Dep { name: "auth.core", source: .Workspace }
+        Dep { name: "auth.session", source: .Workspace }
+        Dep { name: "auth.otp", source: .Workspace }
+        Dep { name: "auth.totp", source: .Workspace }
+        Dep { name: "auth.passkey", source: .Workspace }
+        Dep { name: "auth.oidc", source: .Workspace }
+        Dep { name: "auth.client", source: .Workspace }
+        Dep { name: "auth.projection", source: .Workspace }
     ]
 }

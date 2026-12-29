@@ -1,0 +1,9 @@
+/// auth.passkey — Pure sans-I/O WebAuthn registration & assertion verification (caps: []).
+Package {
+    name: "auth.passkey"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core", source: .Workspace }
+    ]
+}

@@ -1,0 +1,470 @@
+namespace auth.totp
+
+/// Hash algorithm for HOTP (RFC 4226) / TOTP (RFC 6238).
+@derive(Copy, Eq, Show)
+pub enum TotpAlgorithm {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+pub fn TotpAlgorithm.label(alg: TotpAlgorithm) -> str {
+    match alg {
+        .Sha1 => "SHA1"
+        .Sha256 => "SHA256"
+        .Sha512 => "SHA512"
+    }
+}
+
+/// TOTP configuration (RFC 6238 defaults: SHA-1, 6 digits, 30s period, ±1 step skew).
+@derive(Copy, Eq, Show)
+pub struct TotpConfig {
+    pub algorithm: TotpAlgorithm = .Sha1
+    /// Number of decimal digits: 6 or 8.
+    pub digits: u8 = 6u8
+    /// Time step in seconds (default 30s).
+    pub step_s: i64 = 30
+    /// Allowed clock skew in steps (±skew, default 1).
+    pub skew: i64 = 1
+}
+
+pub fn TotpConfig.validate(cfg: TotpConfig) fails { auth.core.AuthError } {
+    if cfg.digits != 6u8 && cfg.digits != 8u8 {
+        fail .ConfigurationError { code: "totp_digits" }
+    }
+    if cfg.step_s <= 0 || cfg.step_s > 3600 {
+        fail .ConfigurationError { code: "totp_step" }
+    }
+    if cfg.skew < 0 || cfg.skew > 5 {
+        fail .ConfigurationError { code: "totp_skew" }
+    }
+}
+
+/// Compute RFC 4226 HOTP code for secret bytes and 64-bit counter.
+pub fn hotp(secret: [u8], counter: u64, algorithm: TotpAlgorithm, digits: u8) -> str fails { auth.core.AuthError } {
+    if secret.is_empty() {
+        fail .InvalidInput { code: "totp_empty_secret" }
+    }
+    if digits != 6u8 && digits != 8u8 {
+        fail .ConfigurationError { code: "totp_digits" }
+    }
+    let msg: [u8; 8] = [
+        ((counter >> 56u64) & 0xFFu64).to_u8(),
+        ((counter >> 48u64) & 0xFFu64).to_u8(),
+        ((counter >> 40u64) & 0xFFu64).to_u8(),
+        ((counter >> 32u64) & 0xFFu64).to_u8(),
+        ((counter >> 24u64) & 0xFFu64).to_u8(),
+        ((counter >> 16u64) & 0xFFu64).to_u8(),
+        ((counter >> 8u64) & 0xFFu64).to_u8(),
+        (counter & 0xFFu64).to_u8(),
+    ]
+    let bin_code: u32 = match algorithm {
+        .Sha1 => {
+            let mac: [u8; 20] = std.crypto.hmac_sha1(secret, msg[..])
+            let off = (mac[19] & 0x0Fu8).to_u64()
+            (((mac[off] & 0x7Fu8).to_u32()) << 24u32) |
+            ((mac[off + 1u64].to_u32()) << 16u32) |
+            ((mac[off + 2u64].to_u32()) << 8u32) |
+            (mac[off + 3u64].to_u32())
+        }
+        .Sha256 => {
+            let mac: [u8; 32] = std.crypto.hmac_sha256(secret, msg[..])
+            let off = (mac[31] & 0x0Fu8).to_u64()
+            (((mac[off] & 0x7Fu8).to_u32()) << 24u32) |
+            ((mac[off + 1u64].to_u32()) << 16u32) |
+            ((mac[off + 2u64].to_u32()) << 8u32) |
+            (mac[off + 3u64].to_u32())
+        }
+        .Sha512 => {
+            let mac: [u8; 64] = std.crypto.hmac_sha512(secret, msg[..])
+            let off = (mac[63] & 0x0Fu8).to_u64()
+            (((mac[off] & 0x7Fu8).to_u32()) << 24u32) |
+            ((mac[off + 1u64].to_u32()) << 16u32) |
+            ((mac[off + 2u64].to_u32()) << 8u32) |
+            (mac[off + 3u64].to_u32())
+        }
+    }
+    let modulo: u32 = if digits == 8u8 { 100_000_000u32 } else { 1_000_000u32 }
+    let code_num = bin_code % modulo
+    format_digits(code_num, digits)
+}
+
+priv fn format_digits(value: u32, digits: u8) -> str {
+    let raw = "${value}"
+    let target = digits.to_u64()
+    if raw.len() >= target {
+        return raw
+    }
+    let pad = target - raw.len()
+    let out = ""
+    let i: u64 = 0u64
+    while i < pad {
+        out = "${out}0"
+        i = i + 1u64
+    }
+    "${out}${raw}"
+}
+
+/// Compute RFC 6238 TOTP code at Unix timestamp now_s.
+pub fn totp_at(secret: [u8], now_s: i64, cfg: TotpConfig) -> str fails { auth.core.AuthError } {
+    cfg.validate()?
+    if now_s < 0 {
+        fail .InvalidInput { code: "totp_negative_time" }
+    }
+    let step = (now_s / cfg.step_s).to_u64()
+    hotp(secret, step, cfg.algorithm, cfg.digits)?
+}
+
+/// Verify a TOTP code against secret at now_s within ±cfg.skew steps.
+/// Returns Some(matched_step) on success, None on mismatch.
+/// Uses constant-time string comparison across all candidate steps.
+pub fn verify_totp_code(secret: [u8], code: str, now_s: i64, cfg: TotpConfig) -> Option<i64> fails { auth.core.AuthError } {
+    cfg.validate()?
+    if now_s < 0 {
+        return .None
+    }
+    if code.len() != (cfg.digits.to_u64()) {
+        return .None
+    }
+    let base_step = now_s / cfg.step_s
+    let matched: Option<i64> = .None
+    let delta: i64 = -cfg.skew
+    while delta <= cfg.skew {
+        let candidate_step = base_step + delta
+        if candidate_step >= 0 {
+            let expected = hotp(secret, candidate_step.to_u64(), cfg.algorithm, cfg.digits)?
+            if auth.core.ct_eq(code, expected) && matched is .None {
+                matched = .Some(candidate_step)
+            }
+        }
+        delta = delta + 1
+    }
+    matched
+}
+
+/// Generate a fresh 20-byte (160-bit) TOTP secret.
+pub fn generate_secret() -> Vec<u8> needs { auth.core.Entropy } fails { auth.core.AuthError } {
+    auth.core.Entropy.bytes(20u64)?
+}
+
+/// RFC 3986 percent-encoding for otpauth:// URI components.
+pub fn percent_encode(input: str) -> str {
+    let hex_chars = "0123456789ABCDEF"
+    let hex_bytes = std.bytes.of_str(hex_chars)
+    let raw = std.bytes.of_str(input)
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in raw {
+        let unreserved =
+            (b >= 'A' && b <= 'Z') ||
+            (b >= 'a' && b <= 'z') ||
+            (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex_bytes[((b >> 4u8) & 0x0Fu8).to_u64()])
+            out.push(hex_bytes[(b & 0x0Fu8).to_u64()])
+        }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+/// Build an otpauth://totp/<issuer>:<account>?secret=...&issuer=...&algorithm=...&digits=...&period=... URI.
+pub fn provisioning_uri(issuer: str, account_label: str, secret: [u8], cfg: TotpConfig) -> str fails { auth.core.AuthError } {
+    cfg.validate()?
+    if issuer.is_empty() || account_label.is_empty() || secret.is_empty() {
+        fail .InvalidInput { code: "totp_uri_params" }
+    }
+    let secret_b32 = auth.core.base32_encode(secret)
+    let enc_issuer = percent_encode(issuer)
+    let enc_account = percent_encode(account_label)
+    let alg = cfg.algorithm.label()
+    "otpauth://totp/${enc_issuer}:${enc_account}?secret=${secret_b32}&issuer=${enc_issuer}&algorithm=${alg}&digits=${cfg.digits}&period=${cfg.step_s}"
+}
+
+const RECOVERY_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+/// Normalize a user-entered recovery code (strip dashes/spaces, uppercase).
+pub fn normalize_recovery_code(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in bytes {
+        if b == '-' || b == ' ' {
+            // skip separator
+        } else if b >= 'a' && b <= 'z' {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+/// Keyed SHA-256 hash for recovery code storage (domain-separated by user_id and salt).
+pub fn hash_recovery_code(user_id: str, salt: str, raw_code: str) -> str {
+    let norm = normalize_recovery_code(raw_code)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(
+        std.bytes.of_str("verx-auth-recovery|${salt}").view_of(),
+        std.bytes.of_str("${user_id}|${norm}").view_of()
+    )
+    auth.core.b64url_encode(mac[..])
+}
+
+/// Generate count readable single-use recovery codes (XXXX-XXXX format) and their hashes.
+@derive(Eq, Show)
+pub struct RecoveryBundle {
+    pub plain_codes: Vec<str>
+    pub code_hashes: Vec<str>
+    pub salt: str
+}
+
+pub fn generate_recovery_codes(user_id: str, count: u64) -> RecoveryBundle needs { auth.core.Entropy } fails { auth.core.AuthError } {
+    if user_id.is_empty() || count == 0u64 || count > 32u64 {
+        fail .InvalidInput { code: "recovery_count" }
+    }
+    let salt_bytes = auth.core.Entropy.bytes(16u64)?
+    let salt = auth.core.b64url_encode(salt_bytes.view_of())
+    let alpha = std.bytes.of_str(RECOVERY_ALPHABET)
+    let plain_codes: Vec<str> = Vec.new<str>()
+    let code_hashes: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < count {
+        let rnd = auth.core.Entropy.bytes(8u64)?
+        let buf: Vec<u8> = Vec.new<u8>()
+        let j: u64 = 0u64
+        while j < 8u64 {
+            if j == 4u64 {
+                buf.push('-')
+            }
+            buf.push(alpha[(rnd[j] & 31u8).to_u64()])
+            j = j + 1u64
+        }
+        let code = std.text.from_utf8(buf) catch { _ => fail .Unavailable { code: "utf8" } }
+        let hash = hash_recovery_code(user_id, salt, code)
+        plain_codes.push(code)
+        code_hashes.push(hash)
+        i = i + 1u64
+    }
+    RecoveryBundle { plain_codes, code_hashes, salt }
+}
+
+/// Persisted enrolled TOTP factor record.
+/// secret_sealed is sealed via auth.core.SecretKeyRing (or raw base32 in tests if host wraps externally).
+@derive(Eq, Show)
+pub struct TotpRecord {
+    pub user_id: str
+    pub secret_sealed: str
+    pub algorithm: TotpAlgorithm
+    pub digits: u8
+    pub step_s: i64
+    pub last_accepted_step: Option<i64>
+    pub recovery_salt: str
+    pub recovery_hashes: Vec<str>
+    pub created_at: i64
+}
+
+/// Host-provided TOTP factor store (caps: []).
+pub shareable service TotpStore {
+    fn put(record: TotpRecord) fails { auth.core.AuthError }
+    fn get(user_id: str) -> Option<TotpRecord> fails { auth.core.AuthError }
+    /// Atomically advance last_accepted_step if current last_accepted_step < new_step (replay protection).
+    /// Returns true if accepted, false if replayed (new_step <= last_accepted_step).
+    fn accept_step(user_id: str, new_step: i64) -> bool fails { auth.core.AuthError }
+    /// Atomically consume a matching recovery code hash. Returns true if consumed.
+    fn consume_recovery_hash(user_id: str, code_hash: str) -> bool fails { auth.core.AuthError }
+    fn delete(user_id: str) fails { auth.core.AuthError }
+}
+
+/// Pure in-memory TotpStore layer.
+pub layer TotpStore.Memory: TotpStore {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<TotpRecord>>> = std.sync.Shared.new_mutex(Vec.new<TotpRecord>())
+
+    fn put(record: TotpRecord) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let kept: Vec<TotpRecord> = Vec.new<TotpRecord>()
+            for r in xs {
+                if r.user_id != record.user_id {
+                    kept.push(r.clone())
+                }
+            }
+            kept.push(record.clone())
+            xs = kept
+        }
+    }
+
+    fn get(user_id: str) -> Option<TotpRecord> fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { xs =>
+            let found: Option<TotpRecord> = .None
+            for r in xs {
+                if r.user_id == user_id {
+                    found = .Some(r.clone())
+                }
+            }
+            found
+        }
+    }
+
+    fn accept_step(user_id: str, new_step: i64) -> bool fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let accepted = false
+            let next: Vec<TotpRecord> = Vec.new<TotpRecord>()
+            for r in xs {
+                if r.user_id == user_id {
+                    let ok = match r.last_accepted_step {
+                        .None => true
+                        .Some(prev) => new_step > prev
+                    }
+                    if ok {
+                        accepted = true
+                        next.push(TotpRecord {
+                            user_id: r.user_id.clone(),
+                            secret_sealed: r.secret_sealed.clone(),
+                            algorithm: r.algorithm,
+                            digits: r.digits,
+                            step_s: r.step_s,
+                            last_accepted_step: .Some(new_step),
+                            recovery_salt: r.recovery_salt.clone(),
+                            recovery_hashes: r.recovery_hashes.clone(),
+                            created_at: r.created_at,
+                        })
+                    } else {
+                        next.push(r.clone())
+                    }
+                } else {
+                    next.push(r.clone())
+                }
+            }
+            xs = next
+            accepted
+        }
+    }
+
+    fn consume_recovery_hash(user_id: str, code_hash: str) -> bool fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let consumed = false
+            let next: Vec<TotpRecord> = Vec.new<TotpRecord>()
+            for r in xs {
+                if r.user_id == user_id {
+                    let kept_hashes: Vec<str> = Vec.new<str>()
+                    for h in r.recovery_hashes {
+                        if !consumed && auth.core.ct_eq(h, code_hash) {
+                            consumed = true
+                        } else {
+                            kept_hashes.push(h.clone())
+                        }
+                    }
+                    next.push(TotpRecord {
+                        user_id: r.user_id.clone(),
+                        secret_sealed: r.secret_sealed.clone(),
+                        algorithm: r.algorithm,
+                        digits: r.digits,
+                        step_s: r.step_s,
+                        last_accepted_step: r.last_accepted_step,
+                        recovery_salt: r.recovery_salt.clone(),
+                        recovery_hashes: kept_hashes,
+                        created_at: r.created_at,
+                    })
+                } else {
+                    next.push(r.clone())
+                }
+            }
+            xs = next
+            consumed
+        }
+    }
+
+    fn delete(user_id: str) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let kept: Vec<TotpRecord> = Vec.new<TotpRecord>()
+            for r in xs {
+                if r.user_id != user_id {
+                    kept.push(r.clone())
+                }
+            }
+            xs = kept
+        }
+    }
+}
+
+/// Result of enrolling a user in TOTP MFA.
+@derive(Eq, Show)
+pub struct EnrollmentResult {
+    pub uri: str
+    pub secret_base32: str
+    pub recovery_codes: Vec<str>
+}
+
+/// Enroll a user in TOTP: generates secret + recovery codes, seals secret with ring, stores record.
+pub fn enroll(
+    user_id: str,
+    issuer: str,
+    account_label: str,
+    ring: auth.core.SecretKeyRing,
+    cfg: TotpConfig,
+    recovery_count: u64
+) -> EnrollmentResult needs { auth.core.Entropy, auth.core.WallClock, TotpStore } fails { auth.core.AuthError } {
+    cfg.validate()?
+    let secret = generate_secret()?
+    let uri = provisioning_uri(issuer, account_label, secret.view_of(), cfg)?
+    let secret_b32 = auth.core.base32_encode(secret.view_of())
+    let aad = "totp-secret|${user_id}"
+    let sealed = ring.seal_str(secret_b32, aad)?
+    let bundle = generate_recovery_codes(user_id, recovery_count)?
+    let now = auth.core.WallClock.now_s()
+    TotpStore.put(TotpRecord {
+        user_id: user_id.clone(),
+        secret_sealed: sealed,
+        algorithm: cfg.algorithm,
+        digits: cfg.digits,
+        step_s: cfg.step_s,
+        last_accepted_step: .None,
+        recovery_salt: bundle.salt,
+        recovery_hashes: bundle.code_hashes,
+        created_at: now,
+    })?
+    EnrollmentResult {
+        uri,
+        secret_base32: secret_b32,
+        recovery_codes: bundle.plain_codes,
+    }
+}
+
+/// Verify an enrolled user's TOTP code with strict same-window replay protection.
+pub fn verify_enrolled(
+    user_id: str,
+    code: str,
+    ring: auth.core.SecretKeyRing,
+    skew: i64
+) -> i64 needs { auth.core.WallClock, TotpStore } fails { auth.core.AuthError } {
+    let rec = TotpStore.get(user_id)? ?? fail .InvalidCredentials
+    let aad = "totp-secret|${user_id}"
+    let secret_b32 = ring.open_str(rec.secret_sealed, aad) catch { _ => fail .InvalidCredentials }
+    let secret = auth.core.base32_decode(secret_b32) catch { _ => fail .InvalidCredentials }
+    let cfg = TotpConfig {
+        algorithm: rec.algorithm,
+        digits: rec.digits,
+        step_s: rec.step_s,
+        skew,
+    }
+    let now = auth.core.WallClock.now_s()
+    let step = verify_totp_code(secret.view_of(), code, now, cfg)? ?? fail .InvalidCredentials
+    let accepted = TotpStore.accept_step(user_id, step)?
+    if !accepted {
+        fail .InvalidCredentials
+    }
+    step
+}
+
+/// Verify and atomically consume a single-use recovery code for an enrolled user.
+pub fn verify_recovery_code(
+    user_id: str,
+    raw_code: str
+) needs { TotpStore } fails { auth.core.AuthError } {
+    let rec = TotpStore.get(user_id)? ?? fail .InvalidCredentials
+    let hash = hash_recovery_code(user_id, rec.recovery_salt, raw_code)
+    let consumed = TotpStore.consume_recovery_hash(user_id, hash)?
+    if !consumed {
+        fail .InvalidCredentials
+    }
+}

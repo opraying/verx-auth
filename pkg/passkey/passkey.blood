@@ -1,0 +1,666 @@
+namespace auth.passkey
+
+/// COSE algorithm identifiers (IANA COSE Algorithms registry).
+pub const COSE_ALG_ES256: i64 = -7
+pub const COSE_ALG_EDDSA: i64 = -8
+pub const COSE_ALG_RS256: i64 = -257
+
+/// Parsed COSE public key extracted from WebAuthn attestedCredentialData.
+@derive(Eq, Show)
+pub enum CosePublicKey {
+    Ed25519 { x: [u8; 32] },
+    Es256 { x: [u8; 32], y: [u8; 32] },
+    Rs256 { n: Vec<u8>, e: Vec<u8> },
+}
+
+pub fn CosePublicKey.alg_id(k: CosePublicKey) -> i64 {
+    match k {
+        .Ed25519 { .. } => COSE_ALG_EDDSA
+        .Es256 { .. } => COSE_ALG_ES256
+        .Rs256 { .. } => COSE_ALG_RS256
+    }
+}
+
+/// Pluggable signature verifier for WebAuthn assertions (caps: []).
+/// Built-in SignatureVerifier.Default verifies Ed25519 purely in Blood;
+/// hosts can provide a layer adding ES256/RS256 via jose/OpenSSL.
+pub shareable service SignatureVerifier {
+    fn verify(key: CosePublicKey, message: [u8], signature: [u8]) -> bool fails { auth.core.AuthError }
+}
+
+pub layer SignatureVerifier.Default: SignatureVerifier {
+    fn verify(key: CosePublicKey, message: [u8], signature: [u8]) -> bool fails { auth.core.AuthError } {
+        match key {
+            .Ed25519 { x } => {
+                if signature.len() != 64u64 {
+                    return false
+                }
+                std.crypto.ed25519_verify_bytes(x, message, signature) == .Valid
+            }
+            .Es256 { .. } => fail .CryptoError { code: "passkey_es256_verifier_required" }
+            .Rs256 { .. } => fail .CryptoError { code: "passkey_rs256_verifier_required" }
+        }
+    }
+}
+
+/// Relying Party verification rules.
+@derive(Eq, Show)
+pub struct PasskeyRules {
+    pub rp_id: str
+    pub expected_origin: str
+    pub require_uv: bool = false
+    pub allow_cross_origin: bool = false
+    pub challenge_ttl_s: i64 = 300
+}
+
+/// Parsed WebAuthn clientDataJSON.
+@derive(Eq, Show)
+pub struct ClientData {
+    pub ceremony_type: str
+    pub challenge: str
+    pub origin: str
+    pub cross_origin: bool
+}
+
+/// Parse WebAuthn clientDataJSON bytes using std.json.Cursor.
+pub fn parse_client_data(raw: [u8]) -> ClientData fails { auth.core.AuthError } {
+    let cur = std.json.Cursor.new(raw)
+    let ceremony_type = cur.opt_str("type") catch { _ => fail .InvalidInput { code: "client_data_json" } } ?? fail .InvalidInput { code: "client_data_type" }
+    let challenge = cur.opt_str("challenge") catch { _ => fail .InvalidInput { code: "client_data_json" } } ?? fail .InvalidInput { code: "client_data_challenge" }
+    let origin = cur.opt_str("origin") catch { _ => fail .InvalidInput { code: "client_data_json" } } ?? fail .InvalidInput { code: "client_data_origin" }
+    let cross_origin = cur.bool_or("crossOrigin", false) catch { _ => fail .InvalidInput { code: "client_data_cross_origin" } }
+    ClientData { ceremony_type, challenge, origin, cross_origin }
+}
+
+/// Parsed WebAuthn authenticatorData flags & fields.
+@derive(Eq)
+pub struct AuthenticatorData {
+    pub rp_id_hash: [u8; 32]
+    pub user_present: bool
+    pub user_verified: bool
+    pub backup_eligible: bool
+    pub backup_state: bool
+    pub attested_data_included: bool
+    pub extensions_included: bool
+    pub sign_count: u32
+    pub aaguid: Option<[u8; 16]>
+    pub credential_id: Option<Vec<u8>>
+    pub public_key_cbor: Option<Vec<u8>>
+}
+
+/// Parse WebAuthn binary authenticatorData (W3C WebAuthn Level 2 §6.1).
+pub fn parse_authenticator_data(raw: [u8]) -> AuthenticatorData fails { auth.core.AuthError } {
+    if raw.len() < 37u64 {
+        fail .InvalidInput { code: "auth_data_short" }
+    }
+    let rp_id_hash: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        rp_id_hash[i] = raw[i]
+        i = i + 1u64
+    }
+    let flags = raw[32]
+    let user_present = (flags & 0x01u8) != 0u8
+    let user_verified = (flags & 0x04u8) != 0u8
+    let backup_eligible = (flags & 0x08u8) != 0u8
+    let backup_state = (flags & 0x10u8) != 0u8
+    let attested_data_included = (flags & 0x40u8) != 0u8
+    let extensions_included = (flags & 0x80u8) != 0u8
+
+    let sign_count: u32 =
+        (raw[33].to_u32() << 24u32) |
+        (raw[34].to_u32() << 16u32) |
+        (raw[35].to_u32() << 8u32) |
+        raw[36].to_u32()
+
+    let aaguid: Option<[u8; 16]> = .None
+    let credential_id: Option<Vec<u8>> = .None
+    let public_key_cbor: Option<Vec<u8>> = .None
+
+    if attested_data_included {
+        if raw.len() < 55u64 {
+            fail .InvalidInput { code: "auth_data_at_short" }
+        }
+        let aa: [u8; 16] = [0u8; 16]
+        let k: u64 = 0u64
+        while k < 16u64 {
+            aa[k] = raw[37u64 + k]
+            k = k + 1u64
+        }
+        let cred_len: u64 = ((raw[53].to_u64() << 8u64) | raw[54].to_u64())
+        if cred_len == 0u64 || cred_len > 1023u64 {
+            fail .InvalidInput { code: "auth_data_cred_len" }
+        }
+        let cred_end = 55u64 + cred_len
+        if raw.len() <= cred_end {
+            fail .InvalidInput { code: "auth_data_cred_trunc" }
+        }
+        let cid: Vec<u8> = Vec.new<u8>()
+        let j: u64 = 55u64
+        while j < cred_end {
+            cid.push(raw[j])
+            j = j + 1u64
+        }
+        let cbor_rest: Vec<u8> = Vec.new<u8>()
+        let m: u64 = cred_end
+        while m < raw.len() {
+            cbor_rest.push(raw[m])
+            m = m + 1u64
+        }
+        aaguid = .Some(aa)
+        credential_id = .Some(cid)
+        public_key_cbor = .Some(cbor_rest)
+    }
+
+    AuthenticatorData {
+        rp_id_hash,
+        user_present,
+        user_verified,
+        backup_eligible,
+        backup_state,
+        attested_data_included,
+        extensions_included,
+        sign_count,
+        aaguid,
+        credential_id,
+        public_key_cbor,
+    }
+}
+
+// --- Minimal CBOR decoder for COSE_Key (RFC 8949 + RFC 8152) ---
+
+priv fn cbor_read_arg(buf: [u8], pos: u64, ai: u8) -> (u64, u64) fails { auth.core.AuthError } {
+    if ai < 24u8 {
+        return (ai.to_u64(), pos)
+    } else if ai == 24u8 {
+        if pos + 1u64 > buf.len() { fail .InvalidInput { code: "cbor_eof" } }
+        let v = buf[pos].to_u64()
+        return (v, pos + 1u64)
+    } else if ai == 25u8 {
+        if pos + 2u64 > buf.len() { fail .InvalidInput { code: "cbor_eof" } }
+        let v = (buf[pos].to_u64() << 8u64) | buf[pos + 1u64].to_u64()
+        return (v, pos + 2u64)
+    } else if ai == 26u8 {
+        if pos + 4u64 > buf.len() { fail .InvalidInput { code: "cbor_eof" } }
+        let v = (buf[pos].to_u64() << 24u64) | (buf[pos + 1u64].to_u64() << 16u64) | (buf[pos + 2u64].to_u64() << 8u64) | buf[pos + 3u64].to_u64()
+        return (v, pos + 4u64)
+    }
+    fail .InvalidInput { code: "cbor_ai" }
+}
+
+priv fn cbor_read_int(buf: [u8], pos: u64) -> (i64, u64) fails { auth.core.AuthError } {
+    if pos >= buf.len() { fail .InvalidInput { code: "cbor_eof" } }
+    let head = buf[pos]
+    let major = head >> 5u8
+    let ai = head & 0x1Fu8
+    let (arg, next) = cbor_read_arg(buf, pos + 1u64, ai)?
+    if major == 0u8 {
+        return (arg.to_i64(), next)
+    } else if major == 1u8 {
+        return (-1 - arg.to_i64(), next)
+    }
+    fail .InvalidInput { code: "cbor_expected_int" }
+}
+
+priv fn cbor_read_bytes(buf: [u8], pos: u64) -> (Vec<u8>, u64) fails { auth.core.AuthError } {
+    if pos >= buf.len() { fail .InvalidInput { code: "cbor_eof" } }
+    let head = buf[pos]
+    let major = head >> 5u8
+    let ai = head & 0x1Fu8
+    if major != 2u8 {
+        fail .InvalidInput { code: "cbor_expected_bytes" }
+    }
+    let (len, start) = cbor_read_arg(buf, pos + 1u64, ai)?
+    if start + len > buf.len() {
+        fail .InvalidInput { code: "cbor_bytes_eof" }
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < len {
+        out.push(buf[start + i])
+        i = i + 1u64
+    }
+    (out, start + len)
+}
+
+priv fn cbor_skip(buf: [u8], pos: u64) -> u64 fails { auth.core.AuthError } {
+    if pos >= buf.len() { fail .InvalidInput { code: "cbor_eof" } }
+    let head = buf[pos]
+    let major = head >> 5u8
+    let ai = head & 0x1Fu8
+    let (arg, next) = cbor_read_arg(buf, pos + 1u64, ai)?
+    if major == 0u8 || major == 1u8 || major == 7u8 {
+        return next
+    } else if major == 2u8 || major == 3u8 {
+        if next + arg > buf.len() { fail .InvalidInput { code: "cbor_skip_eof" } }
+        return next + arg
+    }
+    fail .InvalidInput { code: "cbor_skip_unsupported" }
+}
+
+priv fn copy_32(v: Vec<u8>) -> [u8; 32] fails { auth.core.AuthError } {
+    if v.len() != 32u64 {
+        fail .InvalidInput { code: "cose_coord_len" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = v[i]
+        i = i + 1u64
+    }
+    out
+}
+
+/// Parse a CBOR-encoded COSE_Key supporting Ed25519 (alg -8), ES256 (alg -7), and RS256 (alg -257).
+pub fn parse_cose_public_key(cbor: [u8]) -> CosePublicKey fails { auth.core.AuthError } {
+    if cbor.is_empty() {
+        fail .InvalidInput { code: "cose_empty" }
+    }
+    let head = cbor[0]
+    let major = head >> 5u8
+    let ai = head & 0x1Fu8
+    if major != 5u8 {
+        fail .InvalidInput { code: "cose_not_map" }
+    }
+    let (count, start_pos) = cbor_read_arg(cbor, 1u64, ai)?
+    let pos: u64 = start_pos
+    let kty: Option<i64> = .None
+    let alg: Option<i64> = .None
+    let crv: Option<i64> = .None
+    let p_neg1_bytes: Option<Vec<u8>> = .None
+    let p_neg2_bytes: Option<Vec<u8>> = .None
+    let p_neg3_bytes: Option<Vec<u8>> = .None
+
+    let idx: u64 = 0u64
+    while idx < count {
+        let (label, vpos) = cbor_read_int(cbor, pos)?
+        if label == 1 {
+            let (v, npos) = cbor_read_int(cbor, vpos)?
+            kty = .Some(v)
+            pos = npos
+        } else if label == 3 {
+            let (v, npos) = cbor_read_int(cbor, vpos)?
+            alg = .Some(v)
+            pos = npos
+        } else if label == -1 {
+            if vpos < cbor.len() && (cbor[vpos] >> 5u8) == 2u8 {
+                let (b, npos) = cbor_read_bytes(cbor, vpos)?
+                p_neg1_bytes = .Some(b)
+                pos = npos
+            } else {
+                let (v, npos) = cbor_read_int(cbor, vpos)?
+                crv = .Some(v)
+                pos = npos
+            }
+        } else if label == -2 {
+            let (b, npos) = cbor_read_bytes(cbor, vpos)?
+            p_neg2_bytes = .Some(b)
+            pos = npos
+        } else if label == -3 {
+            let (b, npos) = cbor_read_bytes(cbor, vpos)?
+            p_neg3_bytes = .Some(b)
+            pos = npos
+        } else {
+            pos = cbor_skip(cbor, vpos)?
+        }
+        idx = idx + 1u64
+    }
+
+    let k = kty ?? fail .InvalidInput { code: "cose_missing_kty" }
+    let a = alg ?? fail .InvalidInput { code: "cose_missing_alg" }
+
+    if k == 1 && a == COSE_ALG_EDDSA {
+        let c = crv ?? fail .InvalidInput { code: "cose_missing_crv" }
+        if c != 6 { fail .InvalidInput { code: "cose_bad_crv" } }
+        let xb = p_neg2_bytes ?? fail .InvalidInput { code: "cose_missing_x" }
+        let x = copy_32(xb)?
+        return .Ed25519 { x }
+    } else if k == 2 && a == COSE_ALG_ES256 {
+        let c = crv ?? fail .InvalidInput { code: "cose_missing_crv" }
+        if c != 1 { fail .InvalidInput { code: "cose_bad_crv" } }
+        let xb = p_neg2_bytes ?? fail .InvalidInput { code: "cose_missing_x" }
+        let yb = p_neg3_bytes ?? fail .InvalidInput { code: "cose_missing_y" }
+        let x = copy_32(xb)?
+        let y = copy_32(yb)?
+        return .Es256 { x, y }
+    } else if k == 3 && a == COSE_ALG_RS256 {
+        let n = p_neg1_bytes ?? fail .InvalidInput { code: "cose_missing_n" }
+        let e = p_neg2_bytes ?? fail .InvalidInput { code: "cose_missing_e" }
+        if n.len() < 256u64 || e.is_empty() {
+            fail .InvalidInput { code: "cose_rsa_weak" }
+        }
+        return .Rs256 { n, e }
+    }
+    fail .InvalidInput { code: "cose_unsupported_alg" }
+}
+
+priv fn cbor_push_uint(mut out: Vec<u8>, major: u8, val: u64) {
+    let m = major << 5u8
+    if val < 24u64 {
+        out.push(m | val.to_u8())
+    } else if val < 256u64 {
+        out.push(m | 24u8)
+        out.push(val.to_u8())
+    } else if val < 65536u64 {
+        out.push(m | 25u8)
+        out.push(((val >> 8u64) & 0xFFu64).to_u8())
+        out.push((val & 0xFFu64).to_u8())
+    } else {
+        out.push(m | 26u8)
+        out.push(((val >> 24u64) & 0xFFu64).to_u8())
+        out.push(((val >> 16u64) & 0xFFu64).to_u8())
+        out.push(((val >> 8u64) & 0xFFu64).to_u8())
+        out.push((val & 0xFFu64).to_u8())
+    }
+}
+
+priv fn cbor_push_int(mut out: Vec<u8>, val: i64) {
+    if val >= 0 {
+        cbor_push_uint(mut out, 0u8, val.to_u64())
+    } else {
+        cbor_push_uint(mut out, 1u8, (-1 - val).to_u64())
+    }
+}
+
+priv fn cbor_push_bytes(mut out: Vec<u8>, data: [u8]) {
+    cbor_push_uint(mut out, 2u8, data.len())
+    for b in data {
+        out.push(b)
+    }
+}
+
+/// Encode a CosePublicKey to canonical CBOR bytes.
+pub fn encode_cose_public_key(key: CosePublicKey) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    match key {
+        .Ed25519 { x } => {
+            cbor_push_uint(mut out, 5u8, 4u64)
+            cbor_push_int(mut out, 1)
+            cbor_push_int(mut out, 1)
+            cbor_push_int(mut out, 3)
+            cbor_push_int(mut out, COSE_ALG_EDDSA)
+            cbor_push_int(mut out, -1)
+            cbor_push_int(mut out, 6)
+            cbor_push_int(mut out, -2)
+            cbor_push_bytes(mut out, x[..])
+        }
+        .Es256 { x, y } => {
+            cbor_push_uint(mut out, 5u8, 5u64)
+            cbor_push_int(mut out, 1)
+            cbor_push_int(mut out, 2)
+            cbor_push_int(mut out, 3)
+            cbor_push_int(mut out, COSE_ALG_ES256)
+            cbor_push_int(mut out, -1)
+            cbor_push_int(mut out, 1)
+            cbor_push_int(mut out, -2)
+            cbor_push_bytes(mut out, x[..])
+            cbor_push_int(mut out, -3)
+            cbor_push_bytes(mut out, y[..])
+        }
+        .Rs256 { n, e } => {
+            cbor_push_uint(mut out, 5u8, 4u64)
+            cbor_push_int(mut out, 1)
+            cbor_push_int(mut out, 3)
+            cbor_push_int(mut out, 3)
+            cbor_push_int(mut out, COSE_ALG_RS256)
+            cbor_push_int(mut out, -1)
+            cbor_push_bytes(mut out, n.view_of())
+            cbor_push_int(mut out, -2)
+            cbor_push_bytes(mut out, e.view_of())
+        }
+    }
+    out
+}
+
+/// Persisted passkey credential record.
+@derive(Eq, Show)
+pub struct PasskeyRecord {
+    pub credential_id: str
+    pub user_id: str
+    pub rp_id: str
+    pub public_key: CosePublicKey
+    pub sign_count: u32
+    pub backup_eligible: bool
+    pub backup_state: bool
+    pub created_at: i64
+}
+
+/// Host-provided passkey persistence service (caps: []).
+pub shareable service PasskeyStore {
+    /// Insert a new passkey; MUST fail AccountLinkConflict if credential_id already exists.
+    fn insert(record: PasskeyRecord) fails { auth.core.AuthError }
+    fn get(credential_id: str) -> Option<PasskeyRecord> fails { auth.core.AuthError }
+    /// Atomic compare-and-swap for sign_count. Returns true if updated, false on mismatch.
+    fn update_sign_count_cas(credential_id: str, expected_old: u32, new_count: u32) -> bool fails { auth.core.AuthError }
+    fn delete(credential_id: str) fails { auth.core.AuthError }
+}
+
+/// Pure in-memory PasskeyStore layer enforcing unique credential_id and atomic signCount CAS.
+pub layer PasskeyStore.Memory: PasskeyStore {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<PasskeyRecord>>> = std.sync.Shared.new_mutex(Vec.new<PasskeyRecord>())
+
+    fn insert(record: PasskeyRecord) fails { auth.core.AuthError } {
+        let dup = std.sync.Shared.with_mutex(rows) { mut xs =>
+            let exists = false
+            for r in xs {
+                if r.credential_id == record.credential_id {
+                    exists = true
+                }
+            }
+            if !exists {
+                xs.push(record.clone())
+            }
+            exists
+        }
+        if dup {
+            fail .AccountLinkConflict
+        }
+    }
+
+    fn get(credential_id: str) -> Option<PasskeyRecord> fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { xs =>
+            let found: Option<PasskeyRecord> = .None
+            for r in xs {
+                if r.credential_id == credential_id {
+                    found = .Some(r.clone())
+                }
+            }
+            found
+        }
+    }
+
+    fn update_sign_count_cas(credential_id: str, expected_old: u32, new_count: u32) -> bool fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let updated = false
+            let next: Vec<PasskeyRecord> = Vec.new<PasskeyRecord>()
+            for r in xs {
+                if r.credential_id == credential_id && r.sign_count == expected_old {
+                    updated = true
+                    next.push(PasskeyRecord {
+                        credential_id: r.credential_id.clone(),
+                        user_id: r.user_id.clone(),
+                        rp_id: r.rp_id.clone(),
+                        public_key: r.public_key.clone(),
+                        sign_count: new_count,
+                        backup_eligible: r.backup_eligible,
+                        backup_state: r.backup_state,
+                        created_at: r.created_at,
+                    })
+                } else {
+                    next.push(r.clone())
+                }
+            }
+            xs = next
+            updated
+        }
+    }
+
+    fn delete(credential_id: str) fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { mut xs =>
+            let kept: Vec<PasskeyRecord> = Vec.new<PasskeyRecord>()
+            for r in xs {
+                if r.credential_id != credential_id {
+                    kept.push(r.clone())
+                }
+            }
+            xs = kept
+        }
+    }
+}
+
+/// Begin WebAuthn registration: issues a single-use challenge bound to (rp_id, user_id).
+pub fn begin_registration(user_id: str, rules: PasskeyRules) -> std.Redacted<str> needs { auth.core.NonceStore } fails { auth.core.AuthError } {
+    if user_id.is_empty() || rules.rp_id.is_empty() {
+        fail .InvalidInput { code: "passkey_params" }
+    }
+    auth.core.NonceStore.issue("webauthn.create", "${rules.rp_id}|${user_id}", rules.challenge_ttl_s)?
+}
+
+/// Begin WebAuthn authentication: issues a single-use challenge bound to rp_id.
+pub fn begin_authentication(rules: PasskeyRules) -> std.Redacted<str> needs { auth.core.NonceStore } fails { auth.core.AuthError } {
+    if rules.rp_id.is_empty() {
+        fail .InvalidInput { code: "passkey_params" }
+    }
+    auth.core.NonceStore.issue("webauthn.get", rules.rp_id.clone(), rules.challenge_ttl_s)?
+}
+
+/// Verify WebAuthn registration response and store the new PasskeyRecord.
+pub fn finish_registration(
+    user_id: str,
+    client_data_json: [u8],
+    authenticator_data: [u8],
+    rules: PasskeyRules
+) -> PasskeyRecord needs { auth.core.NonceStore, auth.core.WallClock, PasskeyStore } fails { auth.core.AuthError } {
+    let cd = parse_client_data(client_data_json)?
+    if cd.ceremony_type != "webauthn.create" {
+        fail .InvalidCredentials
+    }
+    if cd.origin != rules.expected_origin {
+        fail .InvalidCredentials
+    }
+    if cd.cross_origin && !rules.allow_cross_origin {
+        fail .CrossSiteForbidden
+    }
+    let binding = auth.core.NonceStore.consume("webauthn.create", cd.challenge)? ?? fail .InvalidCredentials
+    if !auth.core.ct_eq(binding, "${rules.rp_id}|${user_id}") {
+        fail .InvalidCredentials
+    }
+
+    let ad = parse_authenticator_data(authenticator_data)?
+    let expected_rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str(rules.rp_id).view_of())
+    if !auth.core.ct_eq_bytes(ad.rp_id_hash[..], expected_rp_hash[..]) {
+        fail .InvalidCredentials
+    }
+    if !ad.user_present {
+        fail .InvalidCredentials
+    }
+    if rules.require_uv && !ad.user_verified {
+        fail .InvalidCredentials
+    }
+    if !ad.attested_data_included {
+        fail .InvalidInput { code: "missing_attested_data" }
+    }
+    let cid_bytes = ad.credential_id ?? fail .InvalidInput { code: "missing_cred_id" }
+    let pk_cbor = ad.public_key_cbor ?? fail .InvalidInput { code: "missing_cose_key" }
+    let pub_key = parse_cose_public_key(pk_cbor.view_of())?
+
+    let cred_id = auth.core.b64url_encode(cid_bytes.view_of())
+    let rec = PasskeyRecord {
+        credential_id: cred_id,
+        user_id: user_id.clone(),
+        rp_id: rules.rp_id.clone(),
+        public_key: pub_key,
+        sign_count: ad.sign_count,
+        backup_eligible: ad.backup_eligible,
+        backup_state: ad.backup_state,
+        created_at: auth.core.WallClock.now_s(),
+    }
+    PasskeyStore.insert(rec.clone())?
+    rec
+}
+
+/// Verified WebAuthn authentication assertion result.
+@derive(Eq, Show)
+pub struct VerifiedAssertion {
+    pub user_id: str
+    pub credential_id: str
+    pub sign_count: u32
+    pub user_verified: bool
+}
+
+/// Verify WebAuthn authentication assertion:
+/// - Validates clientDataJSON (type, origin, crossOrigin, single-use challenge)
+/// - Validates authenticatorData (rpIdHash, UP, optional UV)
+/// - Verifies signature over (authenticatorData || SHA-256(clientDataJSON))
+/// - Enforces strict signCount monotonicity when stored > 0 or incoming > 0 (clone detection!)
+pub fn finish_authentication(
+    credential_id: str,
+    client_data_json: [u8],
+    authenticator_data: [u8],
+    signature: [u8],
+    rules: PasskeyRules
+) -> VerifiedAssertion needs { auth.core.NonceStore, PasskeyStore, SignatureVerifier } fails { auth.core.AuthError } {
+    let cd = parse_client_data(client_data_json)?
+    if cd.ceremony_type != "webauthn.get" {
+        fail .InvalidCredentials
+    }
+    if cd.origin != rules.expected_origin {
+        fail .InvalidCredentials
+    }
+    if cd.cross_origin && !rules.allow_cross_origin {
+        fail .CrossSiteForbidden
+    }
+    let binding = auth.core.NonceStore.consume("webauthn.get", cd.challenge)? ?? fail .InvalidCredentials
+    if !auth.core.ct_eq(binding, rules.rp_id) {
+        fail .InvalidCredentials
+    }
+
+    let ad = parse_authenticator_data(authenticator_data)?
+    let expected_rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str(rules.rp_id).view_of())
+    if !auth.core.ct_eq_bytes(ad.rp_id_hash[..], expected_rp_hash[..]) {
+        fail .InvalidCredentials
+    }
+    if !ad.user_present {
+        fail .InvalidCredentials
+    }
+    if rules.require_uv && !ad.user_verified {
+        fail .InvalidCredentials
+    }
+
+    let stored = PasskeyStore.get(credential_id)? ?? fail .InvalidCredentials
+    if stored.rp_id != rules.rp_id {
+        fail .InvalidCredentials
+    }
+
+    // Signed payload = authenticatorData || SHA-256(clientDataJSON)
+    let cd_hash: [u8; 32] = std.crypto.sha256(client_data_json)
+    let signed: Vec<u8> = Vec.new<u8>()
+    for b in authenticator_data {
+        signed.push(b)
+    }
+    for b in cd_hash {
+        signed.push(b)
+    }
+    let valid_sig = SignatureVerifier.verify(stored.public_key.clone(), signed.view_of(), signature)?
+    if !valid_sig {
+        fail .InvalidCredentials
+    }
+
+    // Clone detection: when either stored or incoming signCount is non-zero, incoming MUST strictly exceed stored.
+    if stored.sign_count > 0u32 || ad.sign_count > 0u32 {
+        if ad.sign_count <= stored.sign_count {
+            fail .CryptoError { code: "clone_suspected" }
+        }
+        let ok = PasskeyStore.update_sign_count_cas(credential_id, stored.sign_count, ad.sign_count)?
+        if !ok {
+            fail .InvalidCredentials
+        }
+    }
+
+    VerifiedAssertion {
+        user_id: stored.user_id,
+        credential_id: stored.credential_id,
+        sign_count: ad.sign_count,
+        user_verified: ad.user_verified,
+    }
+}

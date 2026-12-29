@@ -1,0 +1,95 @@
+namespace auth.oidc
+
+priv fn sign_ed25519_jwt(seed: [u8; 32], kid: str, payload_json: str) -> str {
+    let header = "{\"alg\":\"EdDSA\",\"kid\":\"${kid}\",\"typ\":\"JWT\"}"
+    let h_b64 = auth.core.b64url_encode(std.bytes.of_str(header).view_of())
+    let p_b64 = auth.core.b64url_encode(std.bytes.of_str(payload_json).view_of())
+    let input = "${h_b64}.${p_b64}"
+    let sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(input).view_of())
+    let s_b64 = auth.core.b64url_encode(sig[..])
+    "${input}.${s_b64}"
+}
+
+test "OIDC discovery + Apple form_post + ES256 client_secret + EdDSA ID token + JWKS cache" {
+    let disc_json = "{\"issuer\":\"https://accounts.google.com\",\"authorization_endpoint\":\"https://accounts.google.com/o/oauth2/v2/auth\",\"token_endpoint\":\"https://oauth2.googleapis.com/token\",\"jwks_uri\":\"https://www.googleapis.com/oauth2/v3/certs\"}"
+    let disc = parse_discovery(std.bytes.of_str(disc_json).view_of(), "https://accounts.google.com")?
+    assert(disc.issuer == "https://accounts.google.com")
+
+    // Apple client_secret builder enforces max 180d TTL
+    let apple_in = build_apple_client_secret_input("TEAM123", "KEY456", "com.verx.app", 1_700_000_000, 3600)?
+    assert(apple_in.expires_at == 1_700_003_600)
+    assert(apple_in.signing_input == "${apple_in.header_b64}.${apple_in.payload_b64}")
+
+    let bad_ttl = false
+    let _ = build_apple_client_secret_input("TEAM123", "KEY456", "com.verx.app", 1_700_000_000, APPLE_CLIENT_SECRET_MAX_TTL_S + 1) catch { e => {
+        bad_ttl = e == .ConfigurationError { code: "apple_secret_ttl" }
+        AppleClientSecretInput { header_b64: "", payload_b64: "", signing_input: "", expires_at: 0 }
+    } }
+    assert(bad_ttl)
+
+    // GitHub verified primary email extraction
+    let gh_json = "[{\"email\":\"unverified@example.com\",\"primary\":false,\"verified\":false},{\"email\":\"Alice@Example.com\",\"primary\":true,\"verified\":true}]"
+    assert(extract_github_verified_primary_email(std.bytes.of_str(gh_json).view_of())? == .Some("alice@example.com"))
+
+    // Full Apple form_post + EdDSA ID Token + JWKS cache + at_hash
+    let seed: [u8; 32] = [9u8; 32]
+    let pub_x = std.crypto.ed25519_public(seed)
+    let x_b64 = auth.core.b64url_encode(pub_x[..])
+    let jwks_json = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k-ed-1\",\"use\":\"sig\",\"x\":\"${x_b64}\"}]}"
+    let jwks = parse_jwks(std.bytes.of_str(jwks_json).view_of())?
+    assert(jwks.keys.len() == 1u64)
+
+    provide { auth.core.Entropy.Deterministic(55u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock } {
+            provide { auth.core.NonceStore.Memory, JwksCache.Memory, JwsVerifier.Default, auth.otp.AccountStore.Memory } {
+                // JWKS Cache TTL + anti-stampede unknown-kid rate limit
+                JwksCache.put("https://appleid.apple.com", jwks, "public, max-age=300", DEFAULT_JWKS_MIN_TTL_S, DEFAULT_JWKS_MAX_TTL_S)
+                let key = JwksCache.find_key("https://appleid.apple.com", "k-ed-1") ?? { assert(false); return }
+                // Refresh immediately after put is rate-limited (<10s)
+                assert(!JwksCache.allow_unknown_kid_refresh("https://appleid.apple.com", DEFAULT_JWKS_MIN_REFRESH_INTERVAL_S))
+                auth.core.TestClock.advance(11)
+                assert(JwksCache.allow_unknown_kid_refresh("https://appleid.apple.com", DEFAULT_JWKS_MIN_REFRESH_INTERVAL_S))
+                assert(!JwksCache.allow_unknown_kid_refresh("https://appleid.apple.com", DEFAULT_JWKS_MIN_REFRESH_INTERVAL_S))
+
+                // Start Apple auth flow
+                let preset = apple_preset()
+                let started = begin_authorization(preset, "com.verx.app", "https://app.example.com/auth/apple/cb", .None, 300)?
+                assert(started.authorization_url.contains("response_mode=form_post"))
+
+                // Apple form_post callback with first-login user JSON
+                let form_body = "code=auth_code_99&state=${started.state.expose()}&user=%7B%22email%22%3A%22alice%40example.com%22%2C%22name%22%3A%7B%22firstName%22%3A%22Alice%22%2C%22lastName%22%3A%22Lin%22%7D%7D"
+                let cb = parse_form_post_callback(form_body, "apple", "com.verx.app", "https://app.example.com/auth/apple/cb")?
+                assert(cb.code == "auth_code_99")
+                assert(cb.apple_user == .Some(AppleUserInfo { email: .Some("alice@example.com"), first_name: .Some("Alice"), last_name: .Some("Lin") }))
+
+                // Verify ID token with nonce + at_hash
+                let at = "access_tok_123"
+                let at_hash = auth.core.compute_at_hash_sha256(at)
+                let now = auth.core.WallClock.now_s()
+                let payload = "{\"iss\":\"https://appleid.apple.com\",\"sub\":\"apple_sub_1\",\"aud\":\"com.verx.app\",\"exp\":${now + 600},\"iat\":${now},\"nonce\":\"${started.nonce.expose()}\",\"email\":\"alice@example.com\",\"email_verified\":true,\"at_hash\":\"${at_hash}\"}"
+                let jwt = sign_ed25519_jwt(seed, "k-ed-1", payload)
+
+                let claims = verify_id_token(jwt, .Some(key), .None, IdTokenVerifyOptions {
+                    provider_name: "apple",
+                    expected_issuer: "https://appleid.apple.com",
+                    expected_client_id: "com.verx.app",
+                    require_nonce: true,
+                    require_verified_email: true,
+                    access_token: .Some(at),
+                    clock_skew_s: 60,
+                })?
+                assert(claims.sub == "apple_sub_1")
+                assert(claims.email_verified)
+
+                // No-auto-link enforcement: existing email account causes AccountLinkConflict (409)
+                let _ = auth.otp.AccountStore.create_email_account("usr_existing_alice", "alice@example.com", now)?
+                let conflict = false
+                let _ = resolve_oidc_account("apple", "apple_sub_1", "alice@example.com") catch { e => {
+                    conflict = e == .AccountLinkConflict
+                    .None
+                } }
+                assert(conflict)
+            }
+        }
+    }
+}

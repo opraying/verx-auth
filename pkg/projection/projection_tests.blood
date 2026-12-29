@@ -1,0 +1,37 @@
+namespace auth.projection
+
+test "schema_ddl covers all 6 auth tables and DML builders are parameterized" {
+    let ddls = schema_ddl()
+    assert(ddls.len() == 9u64)
+    let joined = ""
+    for d in ddls {
+        joined = "${joined}
+${d}"
+    }
+    assert(joined.contains("auth_accounts"))
+    assert(joined.contains("auth_sessions"))
+    assert(joined.contains("auth_otp_tickets"))
+    assert(joined.contains("auth_identities"))
+    assert(joined.contains("auth_passkeys"))
+    assert(joined.contains("auth_totp"))
+
+    let s1 = upsert_account("usr_1", "alice@example.com", 1700000000)
+    assert(s1.sql.contains("?1") && s1.params.len() == 3u64)
+
+    let s2 = insert_session("hash_1", "usr_1", "macOS", 100, 100, 100)
+    assert(s2.params.len() == 6u64)
+
+    let s3 = update_passkey_sign_count_cas("cred_1", 4, 5)
+    assert(s3.sql.contains("AND sign_count = ?3"))
+    assert(s3.params[0] == .Int(5))
+    assert(s3.params[2] == .Int(4))
+
+    let s4 = upsert_totp("usr_1", "v1.k1.n.c", "SHA1", 6, 30, .None, "salt", "[]", 100)
+    assert(s4.params[5] == .Null)
+
+    provide { SqlSink.Memory } {
+        apply_schema()?
+        SqlSink.exec(s1)?
+        SqlSink.exec(s2)?
+    }
+}

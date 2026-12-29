@@ -1,0 +1,336 @@
+namespace auth.audit
+
+priv fn make_auth_data(rp_id: str, flags: u8, sign_count: u32, cred_id: [u8], cose_key: [u8]) -> Vec<u8> {
+    let rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str(rp_id).view_of())
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in rp_hash { out.push(b) }
+    out.push(flags)
+    out.push(((sign_count >> 24u32) & 0xFFu32).to_u8())
+    out.push(((sign_count >> 16u32) & 0xFFu32).to_u8())
+    out.push(((sign_count >> 8u32) & 0xFFu32).to_u8())
+    out.push((sign_count & 0xFFu32).to_u8())
+    if (flags & 0x40u8) != 0u8 {
+        let i: u64 = 0u64
+        while i < 16u64 { out.push(0u8); i = i + 1u64 }
+        let clen = cred_id.len()
+        out.push(((clen >> 8u64) & 0xFFu64).to_u8())
+        out.push((clen & 0xFFu64).to_u8())
+        for b in cred_id { out.push(b) }
+        for b in cose_key { out.push(b) }
+    }
+    out
+}
+
+priv fn sign_ed_jwt(seed: [u8; 32], header_json: str, payload_json: str) -> str {
+    let h = auth.core.b64url_encode(std.bytes.of_str(header_json).view_of())
+    let p = auth.core.b64url_encode(std.bytes.of_str(payload_json).view_of())
+    let inp = "${h}.${p}"
+    let sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(inp).view_of())
+    let s = auth.core.b64url_encode(sig[..])
+    "${inp}.${s}"
+}
+
+test "attack_totp_replay_and_recovery_tampering" {
+    let key = auth.core.parse_key_hex("111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000")?
+    let ring = auth.core.SecretKeyRing.new("k1", key)?
+
+    provide { auth.core.Entropy.Deterministic(101u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.totp.TotpStore.Memory } {
+            let cfg = auth.totp.TotpConfig {}
+            let enrolled = auth.totp.enroll("usr_mfa", "Verx", "mfa@example.com", ring, cfg, 3u64)?
+            let secret = auth.core.base32_decode(enrolled.secret_base32)?
+            let code = auth.totp.totp_at(secret.view_of(), 1_700_000_000, cfg)?
+
+            // Valid once
+            let _ = auth.totp.verify_enrolled("usr_mfa", code, ring, 1)?
+
+            // Attack 1: replay same code within same 30s window
+            let replay_rejected = false
+            let _ = auth.totp.verify_enrolled("usr_mfa", code, ring, 1) catch { e => {
+                replay_rejected = e == .InvalidCredentials
+                -1i64
+            } }
+            assert(replay_rejected)
+
+            // Attack 2: replay previous-window code even when clock advances by 15s (still same step)
+            auth.core.TestClock.advance(15)
+            let replay2_rejected = false
+            let _ = auth.totp.verify_enrolled("usr_mfa", code, ring, 1) catch { e => {
+                replay2_rejected = e == .InvalidCredentials
+                -1i64
+            } }
+            assert(replay2_rejected)
+
+            // Attack 3: tampered recovery code rejected
+            let rc = enrolled.recovery_codes[0].clone()
+            let tampered_rc = "ZZZZ-ZZZZ"
+            let bad_rc = false
+            auth.totp.verify_recovery_code("usr_mfa", tampered_rc) catch { e => { bad_rc = e == .InvalidCredentials } }
+            assert(bad_rc)
+
+            // Attack 4: recovery code single-use (second use fails)
+            auth.totp.verify_recovery_code("usr_mfa", rc)?
+            let rc_replay = false
+            auth.totp.verify_recovery_code("usr_mfa", rc) catch { e => { rc_replay = e == .InvalidCredentials } }
+            assert(rc_replay)
+        }
+    }
+}
+
+test "attack_passkey_replay_rp_origin_crossorigin_up_clone_and_dup_cred" {
+    let seed: [u8; 32] = [33u8; 32]
+    let pub_x = std.crypto.ed25519_public(seed)
+    let cose = auth.passkey.encode_cose_public_key(.Ed25519 { x: pub_x })
+    let rules = auth.passkey.PasskeyRules {
+        rp_id: "verx.app",
+        expected_origin: "https://verx.app",
+        require_uv: false,
+    }
+
+    provide { auth.core.Entropy.Deterministic(202u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock } {
+            provide { auth.core.NonceStore.Memory, auth.passkey.PasskeyStore.Memory, auth.passkey.SignatureVerifier.Default } {
+                let cred_raw = std.bytes.of_str("cred-attack-1")
+
+                // Attack 1: wrong origin rejected
+                let ch1 = auth.passkey.begin_registration("usr_1", rules)?
+                let cd_bad_origin = "{\"type\":\"webauthn.create\",\"challenge\":\"${ch1.expose()}\",\"origin\":\"https://evil.app\"}"
+                let ad_ok = make_auth_data("verx.app", 0x41u8, 5u32, cred_raw.view_of(), cose.view_of())
+                let bad_origin = false
+                let _ = auth.passkey.finish_registration("usr_1", std.bytes.of_str(cd_bad_origin).view_of(), ad_ok.view_of(), rules) catch { e => {
+                    bad_origin = e == .InvalidCredentials
+                    auth.passkey.PasskeyRecord { credential_id: "", user_id: "", rp_id: "", public_key: .Ed25519 { x: pub_x }, sign_count: 0u32, backup_eligible: false, backup_state: false, created_at: 0 }
+                } }
+                assert(bad_origin)
+
+                // Attack 2: crossOrigin: true rejected with CrossSiteForbidden
+                let ch2 = auth.passkey.begin_registration("usr_1", rules)?
+                let cd_xorigin = "{\"type\":\"webauthn.create\",\"challenge\":\"${ch2.expose()}\",\"origin\":\"https://verx.app\",\"crossOrigin\":true}"
+                let bad_xorigin = false
+                let _ = auth.passkey.finish_registration("usr_1", std.bytes.of_str(cd_xorigin).view_of(), ad_ok.view_of(), rules) catch { e => {
+                    bad_xorigin = e == .CrossSiteForbidden
+                    auth.passkey.PasskeyRecord { credential_id: "", user_id: "", rp_id: "", public_key: .Ed25519 { x: pub_x }, sign_count: 0u32, backup_eligible: false, backup_state: false, created_at: 0 }
+                } }
+                assert(bad_xorigin)
+
+                // Attack 3: wrong RP ID hash rejected
+                let ch3 = auth.passkey.begin_registration("usr_1", rules)?
+                let cd_ok3 = "{\"type\":\"webauthn.create\",\"challenge\":\"${ch3.expose()}\",\"origin\":\"https://verx.app\"}"
+                let ad_bad_rp = make_auth_data("phish.app", 0x41u8, 5u32, cred_raw.view_of(), cose.view_of())
+                let bad_rp = false
+                let _ = auth.passkey.finish_registration("usr_1", std.bytes.of_str(cd_ok3).view_of(), ad_bad_rp.view_of(), rules) catch { e => {
+                    bad_rp = e == .InvalidCredentials
+                    auth.passkey.PasskeyRecord { credential_id: "", user_id: "", rp_id: "", public_key: .Ed25519 { x: pub_x }, sign_count: 0u32, backup_eligible: false, backup_state: false, created_at: 0 }
+                } }
+                assert(bad_rp)
+
+                // Attack 4: UP=0 (user presence bit clear) rejected
+                let ch4 = auth.passkey.begin_registration("usr_1", rules)?
+                let cd_ok4 = "{\"type\":\"webauthn.create\",\"challenge\":\"${ch4.expose()}\",\"origin\":\"https://verx.app\"}"
+                let ad_no_up = make_auth_data("verx.app", 0x40u8, 5u32, cred_raw.view_of(), cose.view_of())
+                let no_up = false
+                let _ = auth.passkey.finish_registration("usr_1", std.bytes.of_str(cd_ok4).view_of(), ad_no_up.view_of(), rules) catch { e => {
+                    no_up = e == .InvalidCredentials
+                    auth.passkey.PasskeyRecord { credential_id: "", user_id: "", rp_id: "", public_key: .Ed25519 { x: pub_x }, sign_count: 0u32, backup_eligible: false, backup_state: false, created_at: 0 }
+                } }
+                assert(no_up)
+
+                // Legitimate registration (sign_count = 5)
+                let ch_reg = auth.passkey.begin_registration("usr_1", rules)?
+                let cd_reg = "{\"type\":\"webauthn.create\",\"challenge\":\"${ch_reg.expose()}\",\"origin\":\"https://verx.app\"}"
+                let rec = auth.passkey.finish_registration("usr_1", std.bytes.of_str(cd_reg).view_of(), ad_ok.view_of(), rules)?
+
+                // Attack 5: challenge replay rejected
+                let ch_replayed = false
+                let _ = auth.passkey.finish_registration("usr_1", std.bytes.of_str(cd_reg).view_of(), ad_ok.view_of(), rules) catch { e => {
+                    ch_replayed = e == .InvalidCredentials
+                    rec.clone()
+                } }
+                assert(ch_replayed)
+
+                // Attack 6: duplicate credential_id rejected with AccountLinkConflict
+                let ch_dup = auth.passkey.begin_registration("usr_2", rules)?
+                let cd_dup = "{\"type\":\"webauthn.create\",\"challenge\":\"${ch_dup.expose()}\",\"origin\":\"https://verx.app\"}"
+                let dup_blocked = false
+                let _ = auth.passkey.finish_registration("usr_2", std.bytes.of_str(cd_dup).view_of(), ad_ok.view_of(), rules) catch { e => {
+                    dup_blocked = e == .AccountLinkConflict
+                    rec.clone()
+                } }
+                assert(dup_blocked)
+
+                // Attack 7: non-advancing signCount (4 <= 5) clone attack rejected
+                let ch_clone = auth.passkey.begin_authentication(rules)?
+                let cd_clone = "{\"type\":\"webauthn.get\",\"challenge\":\"${ch_clone.expose()}\",\"origin\":\"https://verx.app\"}"
+                let cd_clone_b = std.bytes.of_str(cd_clone)
+                let ad_clone = make_auth_data("verx.app", 0x01u8, 4u32, [], [])
+                let cd_hash: [u8; 32] = std.crypto.sha256(cd_clone_b.view_of())
+                let msg: Vec<u8> = Vec.new<u8>()
+                for b in ad_clone { msg.push(b) }
+                for b in cd_hash { msg.push(b) }
+                let sig = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+
+                let clone_blocked = false
+                let _ = auth.passkey.finish_authentication(rec.credential_id, cd_clone_b.view_of(), ad_clone.view_of(), sig[..], rules) catch { e => {
+                    clone_blocked = e == .CryptoError { code: "clone_suspected" }
+                    auth.passkey.VerifiedAssertion { user_id: "", credential_id: "", sign_count: 0u32, user_verified: false }
+                } }
+                assert(clone_blocked)
+            }
+        }
+    }
+}
+
+test "attack_oidc_alg_none_claims_nonce_athash_formpost_csrf_jwks_stampede_and_no_autolink" {
+    let seed: [u8; 32] = [44u8; 32]
+    let pub_x = std.crypto.ed25519_public(seed)
+    let jwk = auth.oidc.Jwk {
+        kid: .Some("k1"),
+        key_use: .Some("sig"),
+        alg: .Some("EdDSA"),
+        material: .OkpEd25519 { x: pub_x },
+    }
+    let dummy_claims = auth.oidc.IdTokenClaims {
+        alg: "", kid: .None, iss: "", sub: "", aud: [], azp: .None, exp: 0, nbf: .None, iat: .None, nonce: .None, email: .None, email_verified: false, at_hash: .None
+    }
+
+    provide { auth.core.Entropy.Deterministic(303u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock } {
+            provide { auth.core.NonceStore.Memory, auth.oidc.JwksCache.Memory, auth.oidc.JwsVerifier.Default, auth.otp.AccountStore.Memory } {
+                let now = auth.core.WallClock.now_s()
+
+                // Attack 1: alg="none" (and mixed case "NoNe") unconditionally rejected
+                let none_jwt = sign_ed_jwt(seed, "{\"alg\":\"NoNe\",\"typ\":\"JWT\"}", "{\"iss\":\"https://accounts.google.com\",\"sub\":\"s1\",\"aud\":\"cli\",\"exp\":${now + 600}}")
+                let alg_none_blocked = false
+                let _ = auth.oidc.verify_id_token(none_jwt, .Some(jwk.clone()), .None, auth.oidc.IdTokenVerifyOptions {
+                    provider_name: "google",
+                    expected_issuer: "https://accounts.google.com",
+                    expected_client_id: "cli",
+                    require_nonce: false,
+                }) catch { e => {
+                    alg_none_blocked = e == .InvalidCredentials
+                    dummy_claims.clone()
+                } }
+                assert(alg_none_blocked)
+
+                // Attack 2: wrong issuer rejected
+                let bad_iss_jwt = sign_ed_jwt(seed, "{\"alg\":\"EdDSA\",\"kid\":\"k1\"}", "{\"iss\":\"https://evil.idp\",\"sub\":\"s1\",\"aud\":\"cli\",\"exp\":${now + 600}}")
+                let bad_iss = false
+                let _ = auth.oidc.verify_id_token(bad_iss_jwt, .Some(jwk.clone()), .None, auth.oidc.IdTokenVerifyOptions {
+                    provider_name: "google",
+                    expected_issuer: "https://accounts.google.com",
+                    expected_client_id: "cli",
+                    require_nonce: false,
+                }) catch { e => {
+                    bad_iss = e == .InvalidCredentials
+                    dummy_claims.clone()
+                } }
+                assert(bad_iss)
+
+                // Attack 3: multi-aud without azp rejected
+                let multi_aud_jwt = sign_ed_jwt(seed, "{\"alg\":\"EdDSA\",\"kid\":\"k1\"}", "{\"iss\":\"https://accounts.google.com\",\"sub\":\"s1\",\"aud\":[\"cli\",\"other_cli\"],\"exp\":${now + 600}}")
+                let missing_azp = false
+                let _ = auth.oidc.verify_id_token(multi_aud_jwt, .Some(jwk.clone()), .None, auth.oidc.IdTokenVerifyOptions {
+                    provider_name: "google",
+                    expected_issuer: "https://accounts.google.com",
+                    expected_client_id: "cli",
+                    require_nonce: false,
+                }) catch { e => {
+                    missing_azp = e == .InvalidCredentials
+                    dummy_claims.clone()
+                } }
+                assert(missing_azp)
+
+                // Attack 4: at_hash mismatch rejected
+                let bad_athash_jwt = sign_ed_jwt(seed, "{\"alg\":\"EdDSA\",\"kid\":\"k1\"}", "{\"iss\":\"https://accounts.google.com\",\"sub\":\"s1\",\"aud\":\"cli\",\"exp\":${now + 600},\"at_hash\":\"AAAAAAAAAAAAAAAAAAAAAA\"}")
+                let bad_at = false
+                let _ = auth.oidc.verify_id_token(bad_athash_jwt, .Some(jwk.clone()), .None, auth.oidc.IdTokenVerifyOptions {
+                    provider_name: "google",
+                    expected_issuer: "https://accounts.google.com",
+                    expected_client_id: "cli",
+                    require_nonce: false,
+                    access_token: .Some("real_access_token"),
+                }) catch { e => {
+                    bad_at = e == .InvalidCredentials
+                    dummy_claims.clone()
+                } }
+                assert(bad_at)
+
+                // Attack 5: nonce replay rejected
+                let start = auth.oidc.begin_authorization(auth.oidc.apple_preset(), "com.verx.app", "https://verx.app/cb", .None, 300)?
+                let n = start.nonce.expose().to_owned()
+                let good_jwt = sign_ed_jwt(seed, "{\"alg\":\"EdDSA\",\"kid\":\"k1\"}", "{\"iss\":\"https://appleid.apple.com\",\"sub\":\"s1\",\"aud\":\"com.verx.app\",\"exp\":${now + 600},\"nonce\":\"${n}\"}")
+                let opts_apple = auth.oidc.IdTokenVerifyOptions {
+                    provider_name: "apple",
+                    expected_issuer: "https://appleid.apple.com",
+                    expected_client_id: "com.verx.app",
+                    require_nonce: true,
+                }
+                let _ = auth.oidc.verify_id_token(good_jwt, .Some(jwk.clone()), .None, opts_apple.clone())?
+                let nonce_replayed = false
+                let _ = auth.oidc.verify_id_token(good_jwt, .Some(jwk.clone()), .None, opts_apple) catch { e => {
+                    nonce_replayed = e == .InvalidCredentials
+                    dummy_claims.clone()
+                } }
+                assert(nonce_replayed)
+
+                // Attack 6: Apple form_post CSRF state mismatch rejected
+                let csrf_blocked = false
+                let _ = auth.oidc.parse_form_post_callback("code=abc&state=forged_state_token_12345678901234567890123", "apple", "com.verx.app", "https://verx.app/cb") catch { e => {
+                    csrf_blocked = e == .InvalidCredentials
+                    auth.oidc.CallbackParams { code: "", state: "", id_token: .None, apple_user: .None }
+                } }
+                assert(csrf_blocked)
+
+                // Attack 7: JWKS unknown-kid anti-stampede rate limit
+                assert(auth.oidc.JwksCache.allow_unknown_kid_refresh("https://accounts.google.com", 10))
+                assert(!auth.oidc.JwksCache.allow_unknown_kid_refresh("https://accounts.google.com", 10))
+
+                // Attack 8: External email collision triggers AccountLinkConflict (NO silent auto-link!)
+                let _ = auth.otp.AccountStore.create_email_account("usr_victim", "victim@example.com", now)?
+                let link_blocked = false
+                let _ = auth.oidc.resolve_oidc_account("google", "attacker_sub", "victim@example.com") catch { e => {
+                    link_blocked = e == .AccountLinkConflict
+                    .None
+                } }
+                assert(link_blocked)
+            }
+        }
+    }
+}
+
+test "attack_client_device_lock_preserves_session_and_tampered_bundle_rejected" {
+    let key = auth.core.parse_key_hex("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")?
+    let ring = auth.core.SecretKeyRing.new("k1", key)?
+    let mgr = auth.client.TokenManager.new("auth_bundle", "dev_ios_1", ring, auth.client.ClientConfig {})
+
+    provide { auth.core.Entropy.Deterministic(404u64), auth.core.TestClock.Memory(1_700_000_000), auth.client.VaultLock.Memory(false) } {
+        provide { auth.core.WallClock.FromTestClock, auth.client.SecretVault.Memory, auth.client.RefreshGate.Memory } {
+            let b = auth.client.TokenBundle {
+                access_token: "acc_live",
+                refresh_token: "ref_live",
+                issued_at: 1_700_000_000,
+                expires_at: 1_700_003_600,
+                account_id: "usr_alice",
+                device_id: "dev_ios_1",
+            }
+            mgr.save(b.clone())?
+
+            // Lock device -> VaultError.NotNow -> MUST return LockedRetryLater, NEVER SignedOut
+            auth.client.VaultLock.set_locked(true)
+            assert(mgr.status(false)? == .LockedRetryLater)
+
+            // Unlock -> credentials still valid!
+            auth.client.VaultLock.set_locked(false)
+            assert(mgr.status(false)? == .Valid { bundle: b })
+
+            // Attack: tampered ciphertext in SecretVault rejected with CryptoError
+            auth.client.SecretVault.keep("auth_bundle", "v1.k1.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBB") catch { _ => assert(false) }
+            let tamper_rejected = false
+            let _ = mgr.status(false) catch { e => {
+                tamper_rejected = e == .CryptoError { code: "token_bundle_tampered" }
+                .SignedOut
+            } }
+            assert(tamper_rejected)
+        }
+    }
+}

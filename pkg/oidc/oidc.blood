@@ -1,0 +1,611 @@
+namespace auth.oidc
+
+/// Validated OIDC Discovery Document (OpenID Connect Discovery 1.0 §3).
+@derive(Eq, Show)
+pub struct DiscoveryDoc {
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub jwks_uri: str
+    pub userinfo_endpoint: Option<str>
+}
+
+priv fn require_https(url: str, code: str) fails { auth.core.AuthError } {
+    if !url.starts_with("https://") {
+        fail .ConfigurationError { code: code.clone() }
+    }
+}
+
+/// Parse & validate an OIDC Discovery JSON document.
+/// Enforces exact issuer match and HTTPS endpoints.
+pub fn parse_discovery(raw: [u8], expected_issuer: str) -> DiscoveryDoc fails { auth.core.AuthError } {
+    let cur = std.json.Cursor.new(raw)
+    let issuer = cur.opt_str("issuer") catch { _ => fail .InvalidInput { code: "discovery_json" } } ?? fail .InvalidInput { code: "discovery_issuer" }
+    if issuer != expected_issuer {
+        fail .InvalidCredentials
+    }
+    let authorization_endpoint = cur.opt_str("authorization_endpoint") catch { _ => fail .InvalidInput { code: "discovery_json" } } ?? fail .InvalidInput { code: "discovery_authz" }
+    let token_endpoint = cur.opt_str("token_endpoint") catch { _ => fail .InvalidInput { code: "discovery_json" } } ?? fail .InvalidInput { code: "discovery_token" }
+    let jwks_uri = cur.opt_str("jwks_uri") catch { _ => fail .InvalidInput { code: "discovery_json" } } ?? fail .InvalidInput { code: "discovery_jwks" }
+    let userinfo_endpoint = cur.opt_str("userinfo_endpoint") catch { _ => .None }
+
+    require_https(issuer, "discovery_https_issuer")?
+    require_https(authorization_endpoint, "discovery_https_authz")?
+    require_https(token_endpoint, "discovery_https_token")?
+    require_https(jwks_uri, "discovery_https_jwks")?
+    match userinfo_endpoint {
+        .Some(u) => require_https(u, "discovery_https_userinfo")?
+        .None => {}
+    }
+    DiscoveryDoc {
+        issuer,
+        authorization_endpoint,
+        token_endpoint,
+        jwks_uri,
+        userinfo_endpoint,
+    }
+}
+
+/// Built-in OAuth2/OIDC provider preset kinds.
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    Apple,
+    Google,
+    GitHub,
+    Generic,
+}
+
+@derive(Eq, Show)
+pub struct ProviderPreset {
+    pub kind: ProviderKind
+    pub name: str
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub jwks_uri: str
+    pub default_scope: str
+    pub use_form_post: bool
+}
+
+pub fn apple_preset() -> ProviderPreset {
+    ProviderPreset {
+        kind: .Apple,
+        name: "apple",
+        issuer: "https://appleid.apple.com",
+        authorization_endpoint: "https://appleid.apple.com/auth/authorize",
+        token_endpoint: "https://appleid.apple.com/auth/token",
+        jwks_uri: "https://appleid.apple.com/auth/keys",
+        default_scope: "name email",
+        use_form_post: true,
+    }
+}
+
+pub fn google_preset() -> ProviderPreset {
+    ProviderPreset {
+        kind: .Google,
+        name: "google",
+        issuer: "https://accounts.google.com",
+        authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+        token_endpoint: "https://oauth2.googleapis.com/token",
+        jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
+        default_scope: "openid email profile",
+        use_form_post: false,
+    }
+}
+
+pub fn github_preset() -> ProviderPreset {
+    ProviderPreset {
+        kind: .GitHub,
+        name: "github",
+        issuer: "https://github.com",
+        authorization_endpoint: "https://github.com/login/oauth/authorize",
+        token_endpoint: "https://github.com/login/oauth/access_token",
+        jwks_uri: "",
+        default_scope: "read:user user:email",
+        use_form_post: false,
+    }
+}
+
+/// Maximum Apple Sign-In client_secret JWT TTL: 180 days (15,552,000s).
+pub const APPLE_CLIENT_SECRET_MAX_TTL_S: i64 = 15_552_000
+
+/// Unsigned ES256 JWT header/payload signing input for Apple client_secret.
+/// Hosts sign signing_input with their Apple P-256 private key (e.g., via blood-objc jose/OpenSSL)
+/// and append "." + base64url(signature).
+@derive(Eq, Show)
+pub struct AppleClientSecretInput {
+    pub header_b64: str
+    pub payload_b64: str
+    pub signing_input: str
+    pub expires_at: i64
+}
+
+pub fn build_apple_client_secret_input(
+    team_id: str,
+    key_id: str,
+    client_id: str,
+    now_s: i64,
+    ttl_s: i64
+) -> AppleClientSecretInput fails { auth.core.AuthError } {
+    if team_id.is_empty() || key_id.is_empty() || client_id.is_empty() {
+        fail .ConfigurationError { code: "apple_secret_params" }
+    }
+    if ttl_s <= 0 || ttl_s > APPLE_CLIENT_SECRET_MAX_TTL_S {
+        fail .ConfigurationError { code: "apple_secret_ttl" }
+    }
+    let exp = now_s + ttl_s
+    let header = "{\"alg\":\"ES256\",\"kid\":\"${key_id}\",\"typ\":\"JWT\"}"
+    let payload = "{\"iss\":\"${team_id}\",\"iat\":${now_s},\"exp\":${exp},\"aud\":\"https://appleid.apple.com\",\"sub\":\"${client_id}\"}"
+    let header_b64 = auth.core.b64url_encode(std.bytes.of_str(header).view_of())
+    let payload_b64 = auth.core.b64url_encode(std.bytes.of_str(payload).view_of())
+    let signing_input = "${header_b64}.${payload_b64}"
+    AppleClientSecretInput { header_b64, payload_b64, signing_input, expires_at: exp }
+}
+
+priv fn url_encode(s: str) -> str {
+    let hex_bytes = std.bytes.of_str("0123456789ABCDEF")
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in raw {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex_bytes[((b >> 4u8) & 0x0Fu8).to_u64()])
+            out.push(hex_bytes[(b & 0x0Fu8).to_u64()])
+        }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+/// Decode application/x-www-form-urlencoded component (+ -> space, %XX -> byte).
+pub fn form_decode(s: str) -> str fails { auth.core.AuthError } {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '+' {
+            out.push(' ')
+            i = i + 1u64
+        } else if b == '%' {
+            if i + 2u64 >= raw.len() {
+                fail .InvalidInput { code: "form_pct_eof" }
+            }
+            let hi = hex_val(raw[i + 1u64]) ?? fail .InvalidInput { code: "form_pct_hex" }
+            let lo = hex_val(raw[i + 2u64]) ?? fail .InvalidInput { code: "form_pct_hex" }
+            out.push((hi << 4u8) | lo)
+            i = i + 3u64
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8(out) catch { _ => fail .InvalidInput { code: "form_utf8" } }
+}
+
+/// Output of begin_authorization: URL + one-time PKCE verifier, state, and nonce.
+pub struct AuthStart {
+    pub authorization_url: str
+    pub state: std.Redacted<str>
+    pub nonce: std.Redacted<str>
+    pub code_verifier: std.Redacted<str>
+    pub code_challenge: str
+}
+
+/// Start an OIDC/OAuth2 authorization flow with PKCE S256 + one-time state & nonce in NonceStore.
+pub fn begin_authorization(
+    preset: ProviderPreset,
+    client_id: str,
+    redirect_uri: str,
+    scope_override: Option<str>,
+    ttl_s: i64
+) -> AuthStart needs { auth.core.Entropy, auth.core.NonceStore } fails { auth.core.AuthError } {
+    require_https(preset.authorization_endpoint, "oidc_https_authz")?
+    if client_id.is_empty() || redirect_uri.is_empty() {
+        fail .InvalidInput { code: "oidc_params" }
+    }
+    let scope = scope_override ?? preset.default_scope.clone()
+    let verifier = auth.core.generate_token_32()?
+    let challenge = auth.core.code_challenge_s256(verifier.expose().to_owned())?
+    let state = auth.core.NonceStore.issue("oidc_state", "${preset.name}|${client_id}|${redirect_uri}", ttl_s)?
+    let nonce = auth.core.NonceStore.issue("oidc_nonce", "${preset.name}|${client_id}", ttl_s)?
+
+    let base = "${preset.authorization_endpoint}?response_type=code&client_id=${url_encode(client_id)}&redirect_uri=${url_encode(redirect_uri)}&scope=${url_encode(scope)}&state=${url_encode(state.expose().to_owned())}&nonce=${url_encode(nonce.expose().to_owned())}&code_challenge=${url_encode(challenge)}&code_challenge_method=S256"
+    let url = if preset.use_form_post {
+        "${base}&response_mode=form_post"
+    } else {
+        base
+    }
+    AuthStart {
+        authorization_url: url,
+        state,
+        nonce,
+        code_verifier: verifier,
+        code_challenge: challenge,
+    }
+}
+
+/// First-login user profile JSON sent by Apple in form_post callbacks.
+@derive(Eq, Show)
+pub struct AppleUserInfo {
+    pub email: Option<str>
+    pub first_name: Option<str>
+    pub last_name: Option<str>
+}
+
+/// Verified callback payload (state already verified & consumed from NonceStore).
+@derive(Eq, Show)
+pub struct CallbackParams {
+    pub code: str
+    pub state: str
+    pub id_token: Option<str>
+    pub apple_user: Option<AppleUserInfo>
+}
+
+priv fn parse_urlencoded_pairs(raw: str) -> Vec<(str, str)> fails { auth.core.AuthError } {
+    let clean = if raw.starts_with("?") { raw[1..raw.len()].clone() } else { raw.clone() }
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    if clean.is_empty() {
+        return out
+    }
+    for pair in clean.split("&") {
+        if pair.is_empty() { continue }
+        let parts: Vec<str> = [p.clone() for p in pair.split("=")]
+        let k = form_decode(parts[0].clone())?
+        let v = if parts.len() >= 2u64 { form_decode(parts[1].clone())? } else { "" }
+        out.push((k, v))
+    }
+    out
+}
+
+priv fn parse_apple_user_json(raw: str) -> AppleUserInfo fails { auth.core.AuthError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let email = cur.opt_str("email") catch { _ => .None }
+    let first_name: Option<str> = .None
+    let last_name: Option<str> = .None
+    let name_opt = cur.opt_field("name") catch { _ => .None }
+    match name_opt {
+        .Some(nc) => {
+            first_name = nc.opt_str("firstName") catch { _ => .None }
+            last_name = nc.opt_str("lastName") catch { _ => .None }
+        }
+        .None => {}
+    }
+    AppleUserInfo { email, first_name, last_name }
+}
+
+priv fn finish_callback_pairs(
+    pairs: Vec<(str, str)>,
+    provider_name: str,
+    client_id: str,
+    redirect_uri: str,
+    allow_apple_user: bool
+) -> CallbackParams needs { auth.core.NonceStore } fails { auth.core.AuthError } {
+    let code = ""
+    let state = ""
+    let id_token: Option<str> = .None
+    let err_code = ""
+    let user_raw = ""
+    for p in pairs {
+        if p.0 == "code" { code = p.1.clone() }
+        else if p.0 == "state" { state = p.1.clone() }
+        else if p.0 == "id_token" { id_token = .Some(p.1.clone()) }
+        else if p.0 == "error" { err_code = p.1.clone() }
+        else if p.0 == "user" { user_raw = p.1.clone() }
+    }
+    if !err_code.is_empty() {
+        fail .InvalidCredentials
+    }
+    if code.is_empty() || state.is_empty() {
+        fail .InvalidInput { code: "oidc_callback_missing_fields" }
+    }
+    let binding = auth.core.NonceStore.consume("oidc_state", state)? ?? fail .InvalidCredentials
+    if !auth.core.ct_eq(binding, "${provider_name}|${client_id}|${redirect_uri}") {
+        fail .InvalidCredentials
+    }
+    let apple_user: Option<AppleUserInfo> = if allow_apple_user && !user_raw.is_empty() {
+        .Some(parse_apple_user_json(user_raw)?)
+    } else {
+        .None
+    }
+    CallbackParams { code, state, id_token, apple_user }
+}
+
+/// Parse & verify a standard OAuth2/OIDC query callback (?code=...&state=...).
+pub fn parse_query_callback(
+    query: str,
+    provider_name: str,
+    client_id: str,
+    redirect_uri: str
+) -> CallbackParams needs { auth.core.NonceStore } fails { auth.core.AuthError } {
+    let pairs = parse_urlencoded_pairs(query)?
+    finish_callback_pairs(pairs, provider_name, client_id, redirect_uri, false)?
+}
+
+/// Parse & verify an Apple Sign-In form_post callback (application/x-www-form-urlencoded body).
+pub fn parse_form_post_callback(
+    form_body: str,
+    provider_name: str,
+    client_id: str,
+    redirect_uri: str
+) -> CallbackParams needs { auth.core.NonceStore } fails { auth.core.AuthError } {
+    let pairs = parse_urlencoded_pairs(form_body)?
+    finish_callback_pairs(pairs, provider_name, client_id, redirect_uri, true)?
+}
+
+/// Pluggable JWS signature verifier (caps: []).
+/// Built-in JwsVerifier.Default verifies EdDSA (OKP Ed25519) and HS256 natively in pure Blood;
+/// hosts plug in ES256/RS256 via blood-objc jose/OpenSSL.
+pub shareable service JwsVerifier {
+    fn verify(
+        alg: str,
+        key: Option<Jwk>,
+        hs256_secret: Option<Vec<u8>>,
+        signing_input: [u8],
+        signature: [u8]
+    ) -> bool fails { auth.core.AuthError }
+}
+
+pub layer JwsVerifier.Default: JwsVerifier {
+    fn verify(
+        alg: str,
+        key: Option<Jwk>,
+        hs256_secret: Option<Vec<u8>>,
+        signing_input: [u8],
+        signature: [u8]
+    ) -> bool fails { auth.core.AuthError } {
+        if alg == "EdDSA" {
+            let jwk = key ?? return false
+            match jwk.material {
+                .OkpEd25519 { x } => {
+                    if signature.len() != 64u64 { return false }
+                    std.crypto.ed25519_verify_bytes(x, signing_input, signature) == .Valid
+                }
+                _ => false
+            }
+        } else if alg == "HS256" {
+            let sec = hs256_secret ?? return false
+            if signature.len() != 32u64 { return false }
+            std.crypto.hmac_sha256_verify(sec.view_of(), signing_input, signature)
+        } else if alg == "ES256" || alg == "RS256" {
+            fail .CryptoError { code: "oidc_alg_verifier_required" }
+        } else {
+            false
+        }
+    }
+}
+
+/// Validated OIDC ID Token claims.
+@derive(Eq, Show)
+pub struct IdTokenClaims {
+    pub alg: str
+    pub kid: Option<str>
+    pub iss: str
+    pub sub: str
+    pub aud: Vec<str>
+    pub azp: Option<str>
+    pub exp: i64
+    pub nbf: Option<i64>
+    pub iat: Option<i64>
+    pub nonce: Option<str>
+    pub email: Option<str>
+    pub email_verified: bool
+    pub at_hash: Option<str>
+}
+
+/// Options for strict OIDC ID Token verification.
+@derive(Eq, Show)
+pub struct IdTokenVerifyOptions {
+    pub provider_name: str
+    pub expected_issuer: str
+    pub expected_client_id: str
+    pub require_nonce: bool = true
+    pub require_verified_email: bool = false
+    pub access_token: Option<str> = .None
+    pub clock_skew_s: i64 = 60
+}
+
+priv fn is_alg_none(alg: str) -> bool {
+    let lower = ascii_lower(alg)
+    lower == "none" || lower.is_empty()
+}
+
+/// Strictly parse & verify an OIDC ID Token JWT:
+/// - Unconditionally rejects alg="none" (case-insensitive)
+/// - Verifies JWS signature via JwsVerifier
+/// - Validates iss, non-empty sub, aud (single or multi-aud requiring azp == client_id)
+/// - Validates exp / nbf / iat with clock_skew_s leeway
+/// - Consumes & verifies nonce via auth.core.NonceStore
+/// - Verifies at_hash when access_token is provided
+pub fn verify_id_token(
+    jwt: str,
+    key: Option<Jwk>,
+    hs256_secret: Option<Vec<u8>>,
+    opts: IdTokenVerifyOptions
+) -> IdTokenClaims needs { auth.core.WallClock, auth.core.NonceStore, JwsVerifier } fails { auth.core.AuthError } {
+    let parts: Vec<str> = [p.clone() for p in jwt.split(".")]
+    if parts.len() != 3u64 {
+        fail .InvalidCredentials
+    }
+    let header_bytes = auth.core.b64url_decode(parts[0].clone()) catch { _ => fail .InvalidCredentials }
+    let payload_bytes = auth.core.b64url_decode(parts[1].clone()) catch { _ => fail .InvalidCredentials }
+    let sig_bytes = auth.core.b64url_decode(parts[2].clone()) catch { _ => fail .InvalidCredentials }
+
+    let hcur = std.json.Cursor.new(header_bytes.view_of())
+    let alg = hcur.opt_str("alg") catch { _ => fail .InvalidCredentials } ?? fail .InvalidCredentials
+    if is_alg_none(alg) {
+        fail .InvalidCredentials
+    }
+    let kid = hcur.opt_str("kid") catch { _ => .None }
+
+    let signing_input_str = "${parts[0]}.${parts[1]}"
+    let sig_ok = JwsVerifier.verify(
+        alg.clone(),
+        key,
+        hs256_secret,
+        std.bytes.of_str(signing_input_str).view_of(),
+        sig_bytes.view_of()
+    )?
+    if !sig_ok {
+        fail .InvalidCredentials
+    }
+
+    let pcur = std.json.Cursor.new(payload_bytes.view_of())
+    let iss = pcur.opt_str("iss") catch { _ => fail .InvalidCredentials } ?? fail .InvalidCredentials
+    let sub = pcur.opt_str("sub") catch { _ => fail .InvalidCredentials } ?? fail .InvalidCredentials
+    if iss != opts.expected_issuer || sub.is_empty() {
+        fail .InvalidCredentials
+    }
+
+    // Parse aud (either single string or array of strings)
+    let aud_cur = pcur.field("aud") catch { _ => fail .InvalidCredentials }
+    let aud_kind = aud_cur.kind() catch { _ => fail .InvalidCredentials }
+    let aud_list: Vec<str> = Vec.new<str>()
+    match aud_kind {
+        .Str => {
+            let single = aud_cur.as_str() catch { _ => fail .InvalidCredentials }
+            aud_list.push(single)
+        }
+        .Array => {
+            let mut_aud = aud_cur
+            while true {
+                let el = mut_aud.next_elem() catch { _ => fail .InvalidCredentials }
+                match el {
+                    .None => break
+                    .Some(ec) => {
+                        let s = ec.as_str() catch { _ => fail .InvalidCredentials }
+                        aud_list.push(s)
+                    }
+                }
+            }
+        }
+        _ => fail .InvalidCredentials
+    }
+    let aud_matches = false
+    for a in aud_list {
+        if a == opts.expected_client_id {
+            aud_matches = true
+        }
+    }
+    if !aud_matches {
+        fail .InvalidCredentials
+    }
+    let azp = pcur.opt_str("azp") catch { _ => .None }
+    if aud_list.len() > 1u64 {
+        let azp_val = azp.clone() ?? fail .InvalidCredentials
+        if azp_val != opts.expected_client_id {
+            fail .InvalidCredentials
+        }
+    }
+
+    // Time claims: exp (required), nbf (optional), iat (optional)
+    let now = auth.core.WallClock.now_s()
+    let exp = pcur.opt_i64("exp") catch { _ => fail .InvalidCredentials } ?? fail .InvalidCredentials
+    if now - opts.clock_skew_s >= exp {
+        fail .InvalidCredentials
+    }
+    let nbf = pcur.opt_i64("nbf") catch { _ => .None }
+    match nbf {
+        .Some(v) => {
+            if v > now + opts.clock_skew_s {
+                fail .InvalidCredentials
+            }
+        }
+        .None => {}
+    }
+    let iat = pcur.opt_i64("iat") catch { _ => .None }
+    match iat {
+        .Some(v) => {
+            if v > now + opts.clock_skew_s {
+                fail .InvalidCredentials
+            }
+        }
+        .None => {}
+    }
+
+    // Nonce verification (single-use consumption via auth.core.NonceStore)
+    let nonce = pcur.opt_str("nonce") catch { _ => .None }
+    if opts.require_nonce {
+        let nval = nonce.clone() ?? fail .InvalidCredentials
+        let binding = auth.core.NonceStore.consume("oidc_nonce", nval)? ?? fail .InvalidCredentials
+        if !auth.core.ct_eq(binding, "${opts.provider_name}|${opts.expected_client_id}") {
+            fail .InvalidCredentials
+        }
+    }
+
+    // at_hash verification when access_token is supplied
+    let at_hash = pcur.opt_str("at_hash") catch { _ => .None }
+    match opts.access_token {
+        .Some(at) => {
+            let expected_hash = at_hash.clone() ?? fail .InvalidCredentials
+            if !auth.core.verify_at_hash_sha256(at, expected_hash) {
+                fail .InvalidCredentials
+            }
+        }
+        .None => {}
+    }
+
+    let email = pcur.opt_str("email") catch { _ => .None }
+    let email_verified = pcur.bool_or("email_verified", false) catch { _ => false }
+    if opts.require_verified_email && !email_verified {
+        fail .InvalidCredentials
+    }
+
+    IdTokenClaims {
+        alg,
+        kid,
+        iss,
+        sub,
+        aud: aud_list,
+        azp,
+        exp,
+        nbf,
+        iat,
+        nonce,
+        email,
+        email_verified,
+        at_hash,
+    }
+}
+
+/// Extract verified primary email from GitHub /user/emails JSON array response.
+pub fn extract_github_verified_primary_email(raw: [u8]) -> Option<str> fails { auth.core.AuthError } {
+    let mut_cur = std.json.Cursor.new(raw)
+    while true {
+        let el = mut_cur.next_elem() catch { _ => fail .InvalidInput { code: "github_emails_json" } }
+        match el {
+            .None => break
+            .Some(c) => {
+                let primary = c.bool_or("primary", false) catch { _ => false }
+                let verified = c.bool_or("verified", false) catch { _ => false }
+                if primary && verified {
+                    let email = c.opt_str("email") catch { _ => .None }
+                    match email {
+                        .Some(e) => return auth.otp.normalize_email(e)
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve an OIDC external identity against auth.otp.AccountStore WITHOUT auto-linking by email.
+/// Fails AccountLinkConflict (409) if an unlinked external identity's email collides with an existing account!
+pub fn resolve_oidc_account(
+    provider: str,
+    subject: str,
+    email: str
+) -> Option<str> needs { auth.otp.AccountStore } fails { auth.core.AuthError } {
+    auth.otp.AccountStore.resolve_external_no_auto_link(provider, subject, email)?
+}
