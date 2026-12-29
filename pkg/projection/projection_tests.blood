@@ -35,3 +35,46 @@ ${d}"
         SqlSink.exec(s2)?
     }
 }
+
+test "projection_apply_schema_and_batch_exec_recorded_in_sql_log" {
+    provide { SqlSink.Memory, SqlLog.Memory } {
+        apply_schema()?
+        let stmts: Vec<SqlStmt> = Vec.new<SqlStmt>()
+        stmts.push(upsert_account("usr_1", "alice@example.com", 1_700_000_000))
+        stmts.push(insert_session("hash_1", "usr_1", "Mac", 1_700_000_000, 1_700_000_000, 1_700_000_000))
+        stmts.push(touch_session("hash_1", 1_700_000_120))
+        stmts.push(elevate_session("hash_1", 1_700_000_200))
+        SqlSink.exec_batch(stmts)?
+        assert(SqlLog.count() == 0u64)
+    }
+}
+
+test "projection_otp_totp_and_passkey_dml_parameterized_for_sqli_safety" {
+    let payload = "x'; DROP TABLE auth_sessions; --"
+    let s1 = put_otp_ticket(payload.clone(), "mark", "chash", 5, 1_700_000_600)
+    assert(!s1.sql.contains("DROP TABLE"))
+    assert(s1.params.len() == 5u64)
+
+    let s2 = insert_passkey(payload.clone(), "usr_1", "app.example.com", -8, "pk_b64", 1, true, false, 1_700_000_000)
+    assert(!s2.sql.contains("DROP TABLE"))
+    assert(s2.params.len() == 9u64)
+
+    let s3 = update_passkey_sign_count_cas("cred_1", 1, 2)
+    assert(s3.sql.contains("sign_count = ?1") && s3.sql.contains("?2") && s3.sql.contains("?3"))
+    assert(s3.params.len() == 3u64)
+
+    let s4 = upsert_totp("usr_1", "SUPER_SECRET_CIPHERTEXT", "SHA1", 6, 30, .Some(100), "salt", "[]", 1_700_000_000)
+    assert(!s4.sql.contains("SUPER_SECRET_CIPHERTEXT"))
+    assert(s4.params.len() == 9u64)
+}
+
+test "projection_delete_and_prune_statements_use_positional_placeholders" {
+    let d1 = delete_account("usr_1")
+    assert(d1.sql.contains("?1") && d1.params.len() == 1u64)
+    let d2 = delete_sessions_for_user("usr_1")
+    assert(d2.sql.contains("?1") && d2.params.len() == 1u64)
+    let d3 = prune_idle_sessions(1_700_000_000)
+    assert(d3.sql.contains("?1") && d3.params.len() == 1u64)
+    let d4 = delete_identity("apple", "sub_1")
+    assert(d4.sql.contains("?1") && d4.sql.contains("?2") && d4.params.len() == 2u64)
+}

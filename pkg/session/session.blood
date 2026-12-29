@@ -53,6 +53,8 @@ pub shareable service SessionStore {
     fn delete_all_for_user(user_id: str) fails { auth.core.AuthError }
     /// Count active rows for user_id (diagnostics & testing).
     fn count_for_user(user_id: str) -> u64 fails { auth.core.AuthError }
+    /// List stored session rows belonging to user_id.
+    fn list_for_user(user_id: str) -> Vec<SessionRecord> fails { auth.core.AuthError }
 }
 
 /// Pure in-memory SessionStore layer for testing and single-node prototypes.
@@ -161,6 +163,18 @@ pub layer SessionStore.Memory: SessionStore {
                 }
             }
             n
+        }
+    }
+
+    fn list_for_user(user_id: str) -> Vec<SessionRecord> fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { xs =>
+            let out: Vec<SessionRecord> = Vec.new<SessionRecord>()
+            for r in xs {
+                if r.user_id == user_id {
+                    out.push(r.clone())
+                }
+            }
+            out
         }
     }
 }
@@ -286,4 +300,74 @@ pub fn require_fresh(opt: Option<Session>) -> Session fails { auth.core.AuthErro
         fail .FreshAuthRequired
     }
     s
+}
+
+/// Safe public view of a user's active session (never exposes raw token or full token_hash).
+@derive(Eq, Show)
+pub struct SessionInfo {
+    pub session_id: str
+    pub user_id: str
+    pub device: str
+    pub created_at: i64
+    pub last_seen: i64
+    pub fresh_since: i64
+    pub fresh: bool
+    pub is_current: bool
+}
+
+/// Derive a short non-secret session identifier from a SHA-256 token_hash.
+pub fn session_id_from_hash(hash: str) -> str {
+    let take = std.num.min(hash.len(), 12u64)
+    hash[0..take].clone()
+}
+
+/// List all active (non-expired) sessions for user_id, omitting token_hash.
+pub fn list_active(
+    user_id: str,
+    current_token: str,
+    rules: SessionRules,
+) -> Vec<SessionInfo> needs { SessionStore, auth.core.WallClock } fails { auth.core.AuthError } {
+    if user_id.is_empty() {
+        return Vec.new<SessionInfo>()
+    }
+    let now = auth.core.WallClock.now_s()
+    let current_hash = if current_token.is_empty() { "" } else { token_hash(current_token) }
+    let rows = SessionStore.list_for_user(user_id)?
+    let out: Vec<SessionInfo> = Vec.new<SessionInfo>()
+    for r in rows {
+        if r.last_seen <= now - rules.idle || r.created_at <= now - rules.longest {
+            continue
+        }
+        let is_cur = !current_hash.is_empty() && auth.core.ct_eq(r.token_hash, current_hash)
+        out.push(SessionInfo {
+            session_id: session_id_from_hash(r.token_hash),
+            user_id: r.user_id.clone(),
+            device: r.device.clone(),
+            created_at: r.created_at,
+            last_seen: r.last_seen,
+            fresh_since: r.fresh_since,
+            fresh: (now - r.fresh_since) < rules.fresh,
+            is_current: is_cur,
+        })
+    }
+    out
+}
+
+/// Revoke one specific session belonging to user_id by its short session_id.
+/// Enforces ownership: returns false if no session for user_id matches session_id.
+pub fn revoke_by_id(
+    user_id: str,
+    session_id: str,
+) -> bool needs { SessionStore } fails { auth.core.AuthError } {
+    if user_id.is_empty() || session_id.is_empty() {
+        return false
+    }
+    let rows = SessionStore.list_for_user(user_id)?
+    for r in rows {
+        if auth.core.ct_eq(session_id_from_hash(r.token_hash), session_id) {
+            SessionStore.delete(r.token_hash.clone())?
+            return true
+        }
+    }
+    false
 }

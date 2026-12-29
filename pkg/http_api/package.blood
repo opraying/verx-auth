@@ -1,0 +1,15 @@
+/// auth.http_api — Native Blood built-in http (source: .Blood) adapter & session middleware for verx/server/serving.
+Package {
+    name: "auth.http_api"
+    version: "0.2.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "auth.core", source: .Path { path: "../core" } }
+        Dep { name: "auth.session", source: .Path { path: "../session" } }
+        Dep { name: "auth.otp", source: .Path { path: "../otp" } }
+        Dep { name: "auth.totp", source: .Path { path: "../totp" } }
+        Dep { name: "auth.passkey", source: .Path { path: "../passkey" } }
+        Dep { name: "auth.oidc", source: .Path { path: "../oidc" } }
+    ]
+}

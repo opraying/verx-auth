@@ -1,0 +1,360 @@
+namespace auth.flow
+
+priv fn test_in_process_cfg() -> InProcessConfig fails { auth.core.AuthError } {
+    let otp_key = auth.otp.OtpKey.from_bytes(std.crypto.sha256(std.bytes.of_str("flow-otp-key").view_of()))?
+    let ring = auth.core.SecretKeyRing.new("k1", std.crypto.sha256(std.bytes.of_str("flow-ring-k1").view_of()))?
+    let providers: Vec<InProcessOidcProvider> = Vec.new<InProcessOidcProvider>()
+    providers.push(InProcessOidcProvider {
+        preset: auth.oidc.apple_preset(),
+        client_id: "com.verx.app",
+        redirect_uri: "https://app.example.com/auth/oidc/apple/callback",
+    })
+    InProcessConfig {
+        otp_key,
+        key_ring: ring,
+        rp_id: "app.example.com",
+        origin: "https://app.example.com",
+        resend_cooldown_s: 60,
+        oidc_providers: providers,
+    }
+}
+
+test "Email OTP -> SignedIn -> TOTP enroll & step-up -> revoke other session -> SignOut lifecycle" {
+    let cfg = test_in_process_cfg()?
+    provide { auth.core.Entropy.Deterministic(101u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                provide { AuthTransport.InProcess(cfg.clone()) } {
+                    let m = AuthFlowModel.new("MacBook Pro")
+                    m = dispatch(m, .SelectEmail)
+                    assert(m.step == .EnterEmail)
+                    m = dispatch(m, .SetEmail { email: "Alice@Example.com" })
+                    m = dispatch(m, .SubmitEmail)
+                    assert(m.step is .EnterOtpCode { .. })
+
+                    let code = auth.otp.MailBox.last_code("alice@example.com") ?? ""
+                    assert(code.len() == 6u64)
+                    m = dispatch(m, .SetOtpCode { code })
+                    m = dispatch(m, .SubmitOtp)
+
+                    let uid = ""
+                    if m.step is .SignedIn { user_id, email, sessions, totp_enabled, .. } {
+                        uid = user_id.clone()
+                        assert(email == "alice@example.com")
+                        assert(sessions.len() == 1u64)
+                        assert(!totp_enabled)
+                    } else {
+                        assert(false)
+                    }
+
+                    // Add a second device session for same user, refresh, and revoke it
+                    let _other = auth.session.start(uid, "iPad Air", "", cfg.session_rules.clone())?
+                    m = dispatch(m, .RefreshSessions)
+                    let other_sid = ""
+                    if m.step is .SignedIn { sessions, .. } {
+                        assert(sessions.len() == 2u64)
+                        for s in sessions {
+                            if !s.is_current {
+                                other_sid = s.session_id.clone()
+                            }
+                        }
+                    }
+                    assert(!other_sid.is_empty())
+                    m = dispatch(m, .RevokeSession { session_id: other_sid })
+                    if m.step is .SignedIn { sessions, .. } {
+                        assert(sessions.len() == 1u64)
+                    }
+
+                    // Enroll TOTP and verify step-up challenge
+                    m = dispatch(m, .EnrollTotp)
+                    assert(m.totp_enrollment_uri is .Some(_))
+                    assert(m.totp_recovery_codes.len() == 8u64)
+                    let uri = m.totp_enrollment_uri ?? ""
+                    let sec_idx = uri.find("secret=") catch { _ => 0u64 }
+                    let sec_rest = uri[(sec_idx + 7u64)..uri.len()].clone()
+                    let amp = sec_rest.find("&") catch { _ => sec_rest.len() }
+                    let secret = auth.core.base32_decode(sec_rest[0..amp].clone())?
+
+                    auth.core.TestClock.advance(1000)
+                    m = dispatch(m, .StartMfaChallenge { factor: .Totp })
+                    let totp_code = auth.totp.totp_at(secret.view_of(), auth.core.WallClock.now_s(), cfg.totp_config)?
+                    m = dispatch(m, .SetMfaCode { code: totp_code })
+                    m = dispatch(m, .SubmitMfa)
+                    if m.step is .SignedIn { totp_enabled, sessions, .. } {
+                        assert(totp_enabled)
+                        assert(sessions[0].fresh)
+                    } else {
+                        assert(false)
+                    }
+
+                    // Sign out returns to ChooseMethod and clears token
+                    m = dispatch(m, .SignOut)
+                    assert(m.step == .ChooseMethod)
+                    assert(m.session_token.is_empty())
+                }
+            }
+        }
+    }
+}
+
+test "OTP resend cooldown enforced via Tick(now_s)" {
+    let cfg = test_in_process_cfg()?
+    provide { auth.core.Entropy.Deterministic(102u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                provide { AuthTransport.InProcess(cfg) } {
+                    let m = AuthFlowModel.new("iPhone")
+                    m = dispatch(m, .SelectEmail)
+                    m = dispatch(m, .SetEmail { email: "bob@example.com" })
+                    m = dispatch(m, .SubmitEmail)
+                    assert(auth.otp.MailBox.sent_count() == 1u64)
+
+                    // Immediate resend blocked with warning banner
+                    m = dispatch(m, .ResendOtp)
+                    assert(auth.otp.MailBox.sent_count() == 1u64)
+                    if m.banner is .Some(b) { assert(b.kind == .Warning) } else { assert(false) }
+
+                    // Tick initializes last_tick_s, then advances 60s -> cooldown reaches 0
+                    m = dispatch(m, .Tick { now_s: 1_766_980_000 })
+                    m = dispatch(m, .Tick { now_s: 1_766_980_060 })
+                    m = dispatch(m, .ResendOtp)
+                    assert(auth.otp.MailBox.sent_count() == 2u64)
+                }
+            }
+        }
+    }
+}
+
+test "Wrong OTP attempts show error banner and max tries resets cleanly to EnterEmail" {
+    let cfg = test_in_process_cfg()?
+    provide { auth.core.Entropy.Deterministic(103u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                provide { AuthTransport.InProcess(cfg) } {
+                    let m = AuthFlowModel.new("Web")
+                    m = dispatch(m, .SelectEmail)
+                    m = dispatch(m, .SetEmail { email: "bad-email" })
+                    m = dispatch(m, .SubmitEmail)
+                    assert(m.step == .EnterEmail)
+                    if m.banner is .Some(b) { assert(b.kind == .Error) } else { assert(false) }
+
+                    m = dispatch(m, .SetEmail { email: "carol@example.com" })
+                    m = dispatch(m, .SubmitEmail)
+                    let i: u64 = 0u64
+                    while i < 4u64 {
+                        m = dispatch(m, .SetOtpCode { code: "000000" })
+                        m = dispatch(m, .SubmitOtp)
+                        assert(m.step is .EnterOtpCode { .. })
+                        if m.banner is .Some(b) { assert(b.kind == .Error) } else { assert(false) }
+                        i = i + 1u64
+                    }
+                    // 5th wrong attempt resets back to EnterEmail
+                    m = dispatch(m, .SetOtpCode { code: "000000" })
+                    m = dispatch(m, .SubmitOtp)
+                    assert(m.step == .EnterEmail)
+                    assert(m.last_ticket_id.is_empty())
+                }
+            }
+        }
+    }
+}
+
+test "Recovery code MFA fallback and SignOutAll revoke all sessions" {
+    let cfg = test_in_process_cfg()?
+    provide { auth.core.Entropy.Deterministic(104u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                provide { AuthTransport.InProcess(cfg.clone()) } {
+                    let m = AuthFlowModel.new("Desktop")
+                    m = dispatch(m, .SelectEmail)
+                    m = dispatch(m, .SetEmail { email: "dave@example.com" })
+                    m = dispatch(m, .SubmitEmail)
+                    let code = auth.otp.MailBox.last_code("dave@example.com") ?? ""
+                    m = dispatch(m, .SetOtpCode { code })
+                    m = dispatch(m, .SubmitOtp)
+                    m = dispatch(m, .EnrollTotp)
+                    let rc = m.totp_recovery_codes[0].clone()
+
+                    m = dispatch(m, .StartMfaChallenge { factor: .Totp })
+                    m = dispatch(m, .SwitchMfaFactor { factor: .RecoveryCode })
+                    m = dispatch(m, .SetMfaCode { code: rc })
+                    m = dispatch(m, .SubmitMfa)
+                    if m.step is .SignedIn { recovery_codes_remaining, .. } {
+                        assert(recovery_codes_remaining == 7u64)
+                    } else {
+                        assert(false)
+                    }
+
+                    m = dispatch(m, .SignOutAll)
+                    assert(m.step == .ChooseMethod)
+                    assert(m.session_token.is_empty())
+                }
+            }
+        }
+    }
+}
+
+test "Passkey prompt and OIDC redirect transitions work via AuthTransport.InProcess" {
+    let cfg = test_in_process_cfg()?
+    provide { auth.core.Entropy.Deterministic(105u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                provide { AuthTransport.InProcess(cfg) } {
+                    let m = AuthFlowModel.new("iPhone")
+                    m = dispatch(m, .StartPasskey)
+                    if m.step is .PasskeyPrompt { challenge_id } {
+                        assert(!challenge_id.is_empty())
+                    } else {
+                        assert(false)
+                    }
+                    m = dispatch(m, .BackToMethods)
+                    assert(m.step == .ChooseMethod)
+
+                    m = dispatch(m, .StartOidc { provider: "apple" })
+                    if m.step is .OidcRedirect { provider, authorize_url } {
+                        assert(provider == "apple")
+                        assert(authorize_url.contains("appleid.apple.com"))
+                    } else {
+                        assert(false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "CompletePasskey signs in end-to-end and DismissBanner/DismissTotpSecrets clear transient state" {
+    let cfg = test_in_process_cfg()?
+    let seed: [u8; 32] = [0x88u8; 32]
+    let pub_x = std.crypto.ed25519_public(seed)
+    let cose = auth.passkey.encode_cose_public_key(.Ed25519 { x: pub_x })
+    let pk_rules = auth.passkey.PasskeyRules { rp_id: "app.example.com", expected_origin: "https://app.example.com" }
+    provide { auth.core.Entropy.Deterministic(106u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                let _ = auth.otp.AccountStore.create_email_account("usr_fpk", "pk@example.com", 1_766_980_000)?
+                let reg_ch = auth.passkey.begin_registration("usr_fpk", pk_rules)?
+                let cd_reg = "{\"type\":\"webauthn.create\",\"challenge\":\"${reg_ch.expose()}\",\"origin\":\"https://app.example.com\"}"
+                let rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str("app.example.com").view_of())
+                let ad_reg: Vec<u8> = Vec.new<u8>()
+                for b in rp_hash { ad_reg.push(b) }
+                ad_reg.push(0x45u8)
+                ad_reg.push(0u8); ad_reg.push(0u8); ad_reg.push(0u8); ad_reg.push(1u8)
+                let i: u64 = 0u64
+                while i < 16u64 { ad_reg.push(0u8); i = i + 1u64 }
+                let cred_raw = std.bytes.of_str("cred-flow-01")
+                ad_reg.push(0u8); ad_reg.push(cred_raw.len().to_u8())
+                for b in cred_raw { ad_reg.push(b) }
+                for b in cose { ad_reg.push(b) }
+                let rec = auth.passkey.finish_registration("usr_fpk", std.bytes.of_str(cd_reg).view_of(), ad_reg.view_of(), pk_rules)?
+
+                provide { AuthTransport.InProcess(cfg) } {
+                    let m = AuthFlowModel.new("Mac Studio")
+                    m = dispatch(m, .StartPasskey)
+                    let ch = ""
+                    if m.step is .PasskeyPrompt { challenge_id } { ch = challenge_id.clone() }
+                    assert(!ch.is_empty())
+
+                    let cd_auth = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"${ch}\",\"origin\":\"https://app.example.com\"}")
+                    let ad_auth: Vec<u8> = Vec.new<u8>()
+                    for b in rp_hash { ad_auth.push(b) }
+                    ad_auth.push(0x05u8)
+                    ad_auth.push(0u8); ad_auth.push(0u8); ad_auth.push(0u8); ad_auth.push(2u8)
+                    let cd_hash: [u8; 32] = std.crypto.sha256(cd_auth.view_of())
+                    let msg: Vec<u8> = Vec.new<u8>()
+                    for b in ad_auth { msg.push(b) }
+                    for b in cd_hash { msg.push(b) }
+                    let sig = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+                    let sig_vec: Vec<u8> = Vec.new<u8>()
+                    for b in sig { sig_vec.push(b) }
+
+                    m = dispatch(m, .CompletePasskey {
+                        credential_id: rec.credential_id,
+                        client_data_json: cd_auth,
+                        authenticator_data: ad_auth,
+                        signature: sig_vec,
+                    })
+                    if m.step is .SignedIn { user_id, passkey_count, .. } {
+                        assert(user_id == "usr_fpk")
+                        assert(passkey_count == 1u64)
+                    } else {
+                        assert(false)
+                    }
+                    m = dispatch(m, .DismissBanner)
+                    assert(m.banner is .None)
+                    m = dispatch(m, .EnrollTotp)
+                    assert(m.totp_enrollment_uri is .Some(_))
+                    m = dispatch(m, .DismissTotpSecrets)
+                    assert(m.totp_enrollment_uri is .None)
+                    assert(m.totp_recovery_codes.len() == 0u64)
+                }
+            }
+        }
+    }
+}

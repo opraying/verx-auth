@@ -1,0 +1,761 @@
+/// Pure Elm-style sign-in and account security state machine (`caps: []`).
+///
+/// Designed to mount directly inside any `verx` `ui.Component` with either
+/// `AuthTransport.InProcess` (calling `auth.*` directly with zero mocks)
+/// or a host HTTP transport talking to `auth.http_api.AuthApp`.
+namespace auth.flow
+
+/// Supported MFA verification factors.
+@derive(Copy, Eq, Show)
+pub enum MfaFactor {
+    Totp,
+    RecoveryCode,
+}
+
+/// Safe summary of one active device session (never contains raw tokens or hashes).
+@derive(Eq, Show)
+pub struct SessionSummary {
+    pub session_id: str
+    pub device: str
+    pub created_at: i64
+    pub last_seen: i64
+    pub fresh: bool
+    pub is_current: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum BannerKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+@derive(Eq, Show)
+pub struct Banner {
+    pub kind: BannerKind
+    pub message: str
+}
+
+/// Current screen / step in the authentication & security lifecycle.
+@derive(Eq, Show)
+pub enum AuthStep {
+    ChooseMethod,
+    EnterEmail,
+    EnterOtpCode { email: str, ticket_id: str, resend_after_s: i64 },
+    MfaChallenge { factor: MfaFactor },
+    PasskeyPrompt { challenge_id: str },
+    OidcRedirect { provider: str, authorize_url: str },
+    SignedIn {
+        user_id: str,
+        email: str,
+        sessions: Vec<SessionSummary>,
+        totp_enabled: bool,
+        passkey_count: u64,
+        recovery_codes_remaining: u64,
+    },
+}
+
+/// Account snapshot returned after authentication or session refresh.
+@derive(Eq, Show)
+pub struct AccountSnapshot {
+    pub user_id: str
+    pub email: str
+    pub session_token: str
+    pub sessions: Vec<SessionSummary>
+    pub totp_enabled: bool
+    pub passkey_count: u64
+    pub recovery_codes_remaining: u64
+}
+
+/// Result of requesting an email OTP.
+@derive(Eq, Show)
+pub struct OtpRequested {
+    pub email: str
+    pub ticket_id: str
+    pub resend_after_s: i64
+}
+
+/// Result of starting an OIDC authorization flow.
+@derive(Eq, Show)
+pub struct OidcStarted {
+    pub provider: str
+    pub authorize_url: str
+    pub state: str
+}
+
+/// Result of enrolling TOTP MFA.
+@derive(Eq, Show)
+pub struct TotpEnrolled {
+    pub uri: str
+    pub secret_base32: str
+    pub recovery_codes: Vec<str>
+}
+
+/// Host-agnostic transport service used by `dispatch`.
+pub shareable service AuthTransport {
+    fn request_otp(email: str, before_ticket: str) -> OtpRequested fails { auth.core.AuthError }
+    fn verify_otp(ticket_id: str, code: str, device: str) -> AccountSnapshot fails { auth.core.AuthError }
+    fn load_account(token: str) -> AccountSnapshot fails { auth.core.AuthError }
+    fn enroll_totp(token: str) -> TotpEnrolled fails { auth.core.AuthError }
+    fn verify_totp(token: str, code: str) -> AccountSnapshot fails { auth.core.AuthError }
+    fn verify_recovery(token: str, code: str) -> AccountSnapshot fails { auth.core.AuthError }
+    fn begin_passkey() -> str fails { auth.core.AuthError }
+    fn finish_passkey(credential_id: str, client_data_json: Vec<u8>, authenticator_data: Vec<u8>, signature: Vec<u8>, device: str) -> AccountSnapshot fails { auth.core.AuthError }
+    fn start_oidc(provider: str) -> OidcStarted fails { auth.core.AuthError }
+    fn finish_oidc(provider: str, query_or_form: str, is_form_post: bool, device: str) -> AccountSnapshot fails { auth.core.AuthError }
+    fn revoke_session(token: str, session_id: str) -> AccountSnapshot fails { auth.core.AuthError }
+    fn sign_out(token: str) fails { auth.core.AuthError }
+    fn sign_out_all(token: str) fails { auth.core.AuthError }
+}
+
+/// OIDC provider entry for `AuthTransport.InProcess`.
+pub struct InProcessOidcProvider {
+    pub preset: auth.oidc.ProviderPreset
+    pub client_id: str
+    pub redirect_uri: str
+    pub scope_override: Option<str> = .None
+    pub hs256_secret: Option<Vec<u8>> = .None
+    pub state_ttl_s: i64 = 600
+}
+
+/// Configuration for `AuthTransport.InProcess`.
+pub struct InProcessConfig {
+    pub session_rules: auth.session.SessionRules = auth.session.SessionRules {}
+    pub otp_rules: auth.otp.OtpRules = auth.otp.OtpRules {}
+    pub otp_key: auth.otp.OtpKey
+    pub key_ring: auth.core.SecretKeyRing
+    pub totp_issuer: str = "verx-auth"
+    pub totp_config: auth.totp.TotpConfig = auth.totp.TotpConfig {}
+    pub totp_recovery_count: u64 = 8u64
+    pub rp_id: str
+    pub origin: str
+    pub passkey_require_uv: bool = false
+    pub resend_cooldown_s: i64 = 60
+    pub source_label: str = "in-process"
+    pub oidc_providers: Vec<InProcessOidcProvider> = Vec.new<InProcessOidcProvider>()
+}
+
+priv fn to_summaries(items: Vec<auth.session.SessionInfo>) -> Vec<SessionSummary> {
+    let out: Vec<SessionSummary> = Vec.new<SessionSummary>()
+    for it in items {
+        out.push(SessionSummary {
+            session_id: it.session_id.clone(),
+            device: it.device.clone(),
+            created_at: it.created_at,
+            last_seen: it.last_seen,
+            fresh: it.fresh,
+            is_current: it.is_current,
+        })
+    }
+    out
+}
+
+priv fn build_snapshot(token: str, cfg: InProcessConfig) -> AccountSnapshot needs {
+    auth.session.SessionStore,
+    auth.otp.AccountStore,
+    auth.totp.TotpStore,
+    auth.passkey.PasskeyStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let sess = auth.session.who(token.clone(), cfg.session_rules.clone())? ?? fail .InvalidCredentials
+    let email = if auth.otp.AccountStore.get_by_id(sess.user_id.clone())? is .Some(acct) {
+        acct.email
+    } else {
+        ""
+    }
+    let list = auth.session.list_active(sess.user_id.clone(), token.clone(), cfg.session_rules)?
+    let totp_rec = auth.totp.TotpStore.get(sess.user_id.clone())?
+    let totp_enabled = if totp_rec is .Some(_) { true } else { false }
+    let recovery_left: u64 = if totp_rec is .Some(tr) { tr.recovery_hashes.len() } else { 0u64 }
+    let pk_count = auth.passkey.PasskeyStore.count_for_user(sess.user_id.clone())?
+    AccountSnapshot {
+        user_id: sess.user_id,
+        email,
+        session_token: token.clone(),
+        sessions: to_summaries(list),
+        totp_enabled,
+        passkey_count: pk_count,
+        recovery_codes_remaining: recovery_left,
+    }
+}
+
+priv fn find_in_process_oidc(cfg: InProcessConfig, name: str) -> Option<InProcessOidcProvider> {
+    for p in cfg.oidc_providers {
+        if p.preset.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Zero-mock in-process `AuthTransport` calling `auth.*` packages directly.
+pub layer AuthTransport.InProcess(cfg: InProcessConfig): AuthTransport needs {
+    auth.core.Entropy,
+    auth.core.WallClock,
+    auth.core.NonceStore,
+    auth.session.SessionStore,
+    auth.otp.OtpStore,
+    auth.otp.AccountStore,
+    auth.otp.MailSender,
+    auth.totp.TotpStore,
+    auth.passkey.PasskeyStore,
+    auth.passkey.SignatureVerifier,
+    auth.oidc.JwsVerifier,
+    auth.oidc.JwksCache,
+} {
+    fn request_otp(email: str, before_ticket: str) -> OtpRequested fails { auth.core.AuthError } {
+        let norm = auth.otp.normalize_email(email.clone()) ?? fail .InvalidInput { code: "invalid_email" }
+        let ticket = auth.otp.ask(norm.clone(), cfg.source_label.clone(), before_ticket, cfg.otp_rules, cfg.otp_key)?
+        OtpRequested {
+            email: norm,
+            ticket_id: ticket.expose().to_owned(),
+            resend_after_s: cfg.resend_cooldown_s,
+        }
+    }
+
+    fn verify_otp(ticket_id: str, code: str, device: str) -> AccountSnapshot fails { auth.core.AuthError } {
+        let verified = auth.otp.prove(ticket_id, code, cfg.otp_rules, cfg.otp_key)?
+        let raw_tok = auth.session.start(verified.user_id, device, "", cfg.session_rules.clone())?
+        build_snapshot(raw_tok.expose().to_owned(), cfg.clone())?
+    }
+
+    fn load_account(token: str) -> AccountSnapshot fails { auth.core.AuthError } {
+        build_snapshot(token, cfg.clone())?
+    }
+
+    fn enroll_totp(token: str) -> TotpEnrolled fails { auth.core.AuthError } {
+        let sess = auth.session.who(token, cfg.session_rules.clone())? ?? fail .InvalidCredentials
+        let label = if auth.otp.AccountStore.get_by_id(sess.user_id.clone())? is .Some(a) { a.email } else { sess.user_id.clone() }
+        let res = auth.totp.enroll(sess.user_id, cfg.totp_issuer.clone(), label, cfg.key_ring.clone(), cfg.totp_config, cfg.totp_recovery_count)?
+        TotpEnrolled {
+            uri: res.uri,
+            secret_base32: res.secret_base32,
+            recovery_codes: res.recovery_codes,
+        }
+    }
+
+    fn verify_totp(token: str, code: str) -> AccountSnapshot fails { auth.core.AuthError } {
+        let sess = auth.session.who(token.clone(), cfg.session_rules.clone())? ?? fail .InvalidCredentials
+        let _ = auth.totp.verify_enrolled(sess.user_id, code, cfg.key_ring.clone(), cfg.totp_config.skew)?
+        let _ = auth.session.elevate(token.clone(), cfg.session_rules.clone())?
+        build_snapshot(token, cfg.clone())?
+    }
+
+    fn verify_recovery(token: str, code: str) -> AccountSnapshot fails { auth.core.AuthError } {
+        let sess = auth.session.who(token.clone(), cfg.session_rules.clone())? ?? fail .InvalidCredentials
+        auth.totp.verify_recovery_code(sess.user_id, code)?
+        let _ = auth.session.elevate(token.clone(), cfg.session_rules.clone())?
+        build_snapshot(token, cfg.clone())?
+    }
+
+    fn begin_passkey() -> str fails { auth.core.AuthError } {
+        let rules = auth.passkey.PasskeyRules {
+            rp_id: cfg.rp_id.clone(),
+            expected_origin: cfg.origin.clone(),
+            require_uv: cfg.passkey_require_uv,
+        }
+        let ch = auth.passkey.begin_authentication(rules)?
+        ch.expose().to_owned()
+    }
+
+    fn finish_passkey(
+        credential_id: str,
+        client_data_json: Vec<u8>,
+        authenticator_data: Vec<u8>,
+        signature: Vec<u8>,
+        device: str,
+    ) -> AccountSnapshot fails { auth.core.AuthError } {
+        let rules = auth.passkey.PasskeyRules {
+            rp_id: cfg.rp_id.clone(),
+            expected_origin: cfg.origin.clone(),
+            require_uv: cfg.passkey_require_uv,
+        }
+        let asserted = auth.passkey.finish_authentication(
+            credential_id,
+            client_data_json.view_of(),
+            authenticator_data.view_of(),
+            signature.view_of(),
+            rules,
+        )?
+        let raw_tok = auth.session.start(asserted.user_id, device, "", cfg.session_rules.clone())?
+        build_snapshot(raw_tok.expose().to_owned(), cfg.clone())?
+    }
+
+    fn start_oidc(provider: str) -> OidcStarted fails { auth.core.AuthError } {
+        let p = find_in_process_oidc(cfg.clone(), provider.clone()) ?? fail .InvalidInput { code: "unknown_provider" }
+        let started = auth.oidc.begin_authorization(p.preset, p.client_id, p.redirect_uri, p.scope_override, p.state_ttl_s)?
+        OidcStarted {
+            provider: provider.clone(),
+            authorize_url: started.authorization_url,
+            state: started.state.expose().to_owned(),
+        }
+    }
+
+    fn finish_oidc(provider: str, query_or_form: str, is_form_post: bool, device: str) -> AccountSnapshot fails { auth.core.AuthError } {
+        let p = find_in_process_oidc(cfg.clone(), provider.clone()) ?? fail .InvalidInput { code: "unknown_provider" }
+        let cb = if is_form_post {
+            auth.oidc.parse_form_post_callback(query_or_form, p.preset.name.clone(), p.client_id.clone(), p.redirect_uri.clone())?
+        } else {
+            auth.oidc.parse_query_callback(query_or_form, p.preset.name.clone(), p.client_id.clone(), p.redirect_uri.clone())?
+        }
+        let jwt = cb.id_token ?? fail .InvalidInput { code: "missing_id_token" }
+        let opts = auth.oidc.IdTokenVerifyOptions {
+            provider_name: p.preset.name.clone(),
+            expected_issuer: p.preset.issuer.clone(),
+            expected_client_id: p.client_id.clone(),
+            require_nonce: true,
+        }
+        let claims = auth.oidc.verify_id_token(jwt, .None, p.hs256_secret, opts)?
+        let email = claims.email ?? ""
+        let existing = auth.oidc.resolve_oidc_account(p.preset.name.clone(), claims.sub.clone(), email.clone())?
+        let uid = if existing is .Some(u) {
+            u
+        } else {
+            let now = auth.core.WallClock.now_s()
+            let new_uid = "usr_${auth.core.sha256_hex("${p.preset.name}|${claims.sub}")[0..16u64]}"
+            let _ = auth.otp.AccountStore.create_email_account(new_uid.clone(), email, now)?
+            auth.otp.AccountStore.link_external_explicit(new_uid.clone(), p.preset.name, claims.sub)?
+            new_uid
+        }
+        let raw_tok = auth.session.start(uid, device, "", cfg.session_rules.clone())?
+        build_snapshot(raw_tok.expose().to_owned(), cfg.clone())?
+    }
+
+    fn revoke_session(token: str, session_id: str) -> AccountSnapshot fails { auth.core.AuthError } {
+        let sess = auth.session.who(token.clone(), cfg.session_rules.clone())? ?? fail .InvalidCredentials
+        let ok = auth.session.revoke_by_id(sess.user_id, session_id)?
+        if !ok {
+            fail .InvalidInput { code: "session_not_found" }
+        }
+        build_snapshot(token, cfg.clone())?
+    }
+
+    fn sign_out(token: str) fails { auth.core.AuthError } {
+        auth.session.end(token)?
+    }
+
+    fn sign_out_all(token: str) fails { auth.core.AuthError } {
+        let sess = auth.session.who(token, cfg.session_rules.clone())? ?? fail .InvalidCredentials
+        auth.session.end_all(sess.user_id)?
+    }
+}
+
+// --- Elm Model & Messages ---
+
+/// Complete host-agnostic sign-in & account security model.
+pub struct AuthFlowModel {
+    pub step: AuthStep
+    pub email_input: str
+    pub otp_code_input: str
+    pub mfa_code_input: str
+    pub device_label: str
+    pub session_token: str
+    pub last_ticket_id: str
+    pub otp_wrong_attempts: u64
+    pub max_otp_attempts: u64
+    pub last_tick_s: i64
+    pub totp_enrollment_uri: Option<str>
+    pub totp_recovery_codes: Vec<str>
+    pub banner: Option<Banner>
+    pub loading: bool
+}
+
+/// Construct a fresh `AuthFlowModel` starting at `.ChooseMethod`.
+pub fn AuthFlowModel.new(device_label: str) -> AuthFlowModel {
+    AuthFlowModel {
+        step: .ChooseMethod,
+        email_input: "",
+        otp_code_input: "",
+        mfa_code_input: "",
+        device_label: device_label.clone(),
+        session_token: "",
+        last_ticket_id: "",
+        otp_wrong_attempts: 0u64,
+        max_otp_attempts: 5u64,
+        last_tick_s: 0,
+        totp_enrollment_uri: .None,
+        totp_recovery_codes: Vec.new<str>(),
+        banner: .None,
+        loading: false,
+    }
+}
+
+/// Elm messages driving every user interaction and timer tick.
+@derive(Eq, Show)
+pub enum AuthFlowMsg {
+    SelectEmail,
+    BackToMethods,
+    SetEmail { email: str },
+    SetOtpCode { code: str },
+    SetMfaCode { code: str },
+    SetDeviceLabel { device: str },
+    SubmitEmail,
+    ResendOtp,
+    SubmitOtp,
+    Tick { now_s: i64 },
+    StartMfaChallenge { factor: MfaFactor },
+    SwitchMfaFactor { factor: MfaFactor },
+    SubmitMfa,
+    EnrollTotp,
+    DismissTotpSecrets,
+    StartPasskey,
+    CompletePasskey {
+        credential_id: str,
+        client_data_json: Vec<u8>,
+        authenticator_data: Vec<u8>,
+        signature: Vec<u8>,
+    },
+    StartOidc { provider: str },
+    CompleteOidcCallback { provider: str, query_or_form: str, is_form_post: bool },
+    RefreshSessions,
+    RevokeSession { session_id: str },
+    SignOut,
+    SignOutAll,
+    DismissBanner,
+}
+
+priv fn format_error(e: auth.core.AuthError) -> str {
+    match e {
+        .InvalidInput { code } => "Invalid input (${code})."
+        .AmbiguousCredentials => "Ambiguous credentials sent."
+        .InvalidCredentials => "Invalid or expired code or session."
+        .FreshAuthRequired => "Please re-verify your identity to continue."
+        .CrossSiteForbidden => "Cross-site request blocked."
+        .AccountLinkConflict => "This external account is already linked elsewhere."
+        .RateLimited { retry_after_s } => "Too many attempts. Please wait ${retry_after_s}s."
+        .ConfigurationError { code } => "Auth configuration error (${code})."
+        .CryptoError { code } => "Cryptographic verification failed (${code})."
+        .Unavailable { code } => "Authentication service temporarily unavailable (${code})."
+    }
+}
+
+priv fn apply_snapshot(m_in: AuthFlowModel, snap: AccountSnapshot, msg: Option<Banner>) -> AuthFlowModel {
+    let m = m_in.clone()
+    m.session_token = snap.session_token.clone()
+    m.otp_code_input = ""
+    m.mfa_code_input = ""
+    m.otp_wrong_attempts = 0u64
+    m.step = .SignedIn {
+        user_id: snap.user_id.clone(),
+        email: snap.email.clone(),
+        sessions: snap.sessions.clone(),
+        totp_enabled: snap.totp_enabled,
+        passkey_count: snap.passkey_count,
+        recovery_codes_remaining: snap.recovery_codes_remaining,
+    }
+    m.banner = msg.clone()
+    m.loading = false
+    m
+}
+
+/// Pure state transition + transport dispatch for `AuthFlowModel`.
+pub fn dispatch(m_in: AuthFlowModel, msg: AuthFlowMsg) -> AuthFlowModel needs { AuthTransport } {
+    let m = m_in.clone()
+    match msg {
+        .SelectEmail => {
+            m.step = .EnterEmail
+            m.banner = .None
+            m
+        }
+        .BackToMethods => {
+            m.step = .ChooseMethod
+            m.otp_code_input = ""
+            m.mfa_code_input = ""
+            m.banner = .None
+            m
+        }
+        .SetEmail { email } => {
+            m.email_input = email.clone()
+            m
+        }
+        .SetOtpCode { code } => {
+            m.otp_code_input = code.clone()
+            m
+        }
+        .SetMfaCode { code } => {
+            m.mfa_code_input = code.clone()
+            m
+        }
+        .SetDeviceLabel { device } => {
+            m.device_label = device.clone()
+            m
+        }
+        .DismissBanner => {
+            m.banner = .None
+            m
+        }
+        .DismissTotpSecrets => {
+            m.totp_enrollment_uri = .None
+            m.totp_recovery_codes = Vec.new<str>()
+            m
+        }
+        .Tick { now_s } => {
+            let delta = if m.last_tick_s > 0 && now_s > m.last_tick_s { now_s - m.last_tick_s } else { 0 }
+            m.last_tick_s = now_s
+            let cur_step = m.step.clone()
+            if cur_step is .EnterOtpCode { email, ticket_id, resend_after_s } {
+                let next_wait = if delta >= resend_after_s { 0 } else { resend_after_s - delta }
+                m.step = .EnterOtpCode { email: email.clone(), ticket_id: ticket_id.clone(), resend_after_s: next_wait }
+            }
+            m
+        }
+        .SubmitEmail => {
+            let norm_opt = auth.otp.normalize_email(m.email_input.clone())
+            if norm_opt is .None {
+                m.banner = .Some(Banner { kind: .Error, message: "Please enter a valid email address." })
+                return m
+            }
+            let err_msg: Option<str> = .None
+            let res_opt: Option<OtpRequested> = try { .Some(AuthTransport.request_otp(m.email_input.clone(), m.last_ticket_id.clone())?) } catch { e => {
+                err_msg = .Some(format_error(e))
+                .None
+            } }
+            if res_opt is .Some(res) {
+                m.last_ticket_id = res.ticket_id.clone()
+                m.otp_code_input = ""
+                m.otp_wrong_attempts = 0u64
+                m.step = .EnterOtpCode {
+                    email: res.email,
+                    ticket_id: res.ticket_id,
+                    resend_after_s: res.resend_after_s,
+                }
+                m.banner = .Some(Banner { kind: .Info, message: "Verification code sent to your email." })
+            } else {
+                m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Failed to send code." })
+            }
+            m
+        }
+        .ResendOtp => {
+            let cur_step = m.step.clone()
+            if cur_step is .EnterOtpCode { email, ticket_id, resend_after_s } {
+                if resend_after_s > 0 {
+                    m.banner = .Some(Banner { kind: .Warning, message: "Please wait ${resend_after_s}s before resending." })
+                    return m
+                }
+                let err_msg: Option<str> = .None
+                let res_opt: Option<OtpRequested> = try { .Some(AuthTransport.request_otp(email, ticket_id)?) } catch { e => {
+                    err_msg = .Some(format_error(e))
+                    .None
+                } }
+                if res_opt is .Some(res) {
+                    m.last_ticket_id = res.ticket_id.clone()
+                    m.otp_code_input = ""
+                    m.otp_wrong_attempts = 0u64
+                    m.step = .EnterOtpCode {
+                        email: res.email,
+                        ticket_id: res.ticket_id,
+                        resend_after_s: res.resend_after_s,
+                    }
+                    m.banner = .Some(Banner { kind: .Info, message: "A fresh verification code has been sent." })
+                } else {
+                    m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Failed to resend code." })
+                }
+            }
+            m
+        }
+        .SubmitOtp => {
+            let cur_step = m.step.clone()
+            if cur_step is .EnterOtpCode { ticket_id, .. } {
+                if m.otp_code_input.trim().is_empty() {
+                    m.banner = .Some(Banner { kind: .Error, message: "Enter the 6-digit verification code." })
+                    return m
+                }
+                let err_msg: Option<str> = .None
+                let snap_opt: Option<AccountSnapshot> = try { .Some(AuthTransport.verify_otp(ticket_id, m.otp_code_input.clone(), m.device_label.clone())?) } catch { e => {
+                    err_msg = .Some(format_error(e))
+                    .None
+                } }
+                if snap_opt is .Some(snap) {
+                    return apply_snapshot(m, snap, .Some(Banner { kind: .Success, message: "Signed in successfully." }))
+                }
+                m.otp_wrong_attempts = m.otp_wrong_attempts + 1u64
+                m.otp_code_input = ""
+                if m.otp_wrong_attempts >= m.max_otp_attempts {
+                    m.step = .EnterEmail
+                    m.last_ticket_id = ""
+                    m.otp_wrong_attempts = 0u64
+                    m.banner = .Some(Banner { kind: .Error, message: "Too many incorrect codes. Please request a new code." })
+                } else {
+                    let left = m.max_otp_attempts - m.otp_wrong_attempts
+                    let msg_txt = err_msg ?? "Invalid code."
+                    m.banner = .Some(Banner { kind: .Error, message: "${msg_txt} (${left} attempts left)" })
+                }
+            }
+            m
+        }
+        .StartMfaChallenge { factor } => {
+            m.mfa_code_input = ""
+            m.step = .MfaChallenge { factor }
+            m.banner = .None
+            m
+        }
+        .SwitchMfaFactor { factor } => {
+            m.mfa_code_input = ""
+            m.step = .MfaChallenge { factor }
+            m.banner = .None
+            m
+        }
+        .SubmitMfa => {
+            let cur_step = m.step.clone()
+            if cur_step is .MfaChallenge { factor } {
+                if m.mfa_code_input.trim().is_empty() {
+                    m.banner = .Some(Banner { kind: .Error, message: "Enter your verification code." })
+                    return m
+                }
+                let err_msg: Option<str> = .None
+                let snap_opt: Option<AccountSnapshot> = match factor {
+                    .Totp => try { .Some(AuthTransport.verify_totp(m.session_token.clone(), m.mfa_code_input.clone())?) } catch { e => {
+                        err_msg = .Some(format_error(e))
+                        .None
+                    } }
+                    .RecoveryCode => try { .Some(AuthTransport.verify_recovery(m.session_token.clone(), m.mfa_code_input.clone())?) } catch { e => {
+                        err_msg = .Some(format_error(e))
+                        .None
+                    } }
+                }
+                if snap_opt is .Some(snap) {
+                    return apply_snapshot(m, snap, .Some(Banner { kind: .Success, message: "Identity verified (fresh session)." }))
+                }
+                m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Verification failed." })
+            }
+            m
+        }
+        .EnrollTotp => {
+            if m.session_token.is_empty() {
+                m.banner = .Some(Banner { kind: .Error, message: "Sign in before enabling two-factor authentication." })
+                return m
+            }
+            let err_msg: Option<str> = .None
+            let enrolled_opt: Option<TotpEnrolled> = try { .Some(AuthTransport.enroll_totp(m.session_token.clone())?) } catch { e => {
+                err_msg = .Some(format_error(e))
+                .None
+            } }
+            if enrolled_opt is .Some(enrolled) {
+                m.totp_enrollment_uri = .Some(enrolled.uri)
+                m.totp_recovery_codes = enrolled.recovery_codes
+                let snap_opt: Option<AccountSnapshot> = try { .Some(AuthTransport.load_account(m.session_token.clone())?) } catch { e => {
+                    err_msg = .Some(format_error(e))
+                    .None
+                } }
+                if snap_opt is .Some(snap) {
+                    return apply_snapshot(m, snap, .Some(Banner { kind: .Success, message: "TOTP enrolled. Save your recovery codes." }))
+                }
+                m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Failed to reload account." })
+            } else {
+                m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Failed to enroll TOTP." })
+            }
+            m
+        }
+        .StartPasskey => {
+            let err_msg: Option<str> = .None
+            let ch_opt: Option<str> = try { .Some(AuthTransport.begin_passkey()?) } catch { e => {
+                err_msg = .Some(format_error(e))
+                .None
+            } }
+            if ch_opt is .Some(ch) {
+                m.step = .PasskeyPrompt { challenge_id: ch }
+                m.banner = .None
+            } else {
+                m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Failed to start passkey sign-in." })
+            }
+            m
+        }
+        .CompletePasskey { credential_id, client_data_json, authenticator_data, signature } => {
+            let err_msg: Option<str> = .None
+            let snap_opt: Option<AccountSnapshot> = try { .Some(AuthTransport.finish_passkey(
+                credential_id,
+                client_data_json,
+                authenticator_data,
+                signature,
+                m.device_label.clone(),
+            )?) } catch { e => {
+                err_msg = .Some(format_error(e))
+                .None
+            } }
+            if snap_opt is .Some(snap) {
+                return apply_snapshot(m, snap, .Some(Banner { kind: .Success, message: "Signed in with passkey." }))
+            }
+            m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Passkey verification failed." })
+            m
+        }
+        .StartOidc { provider } => {
+            let err_msg: Option<str> = .None
+            let started_opt: Option<OidcStarted> = try { .Some(AuthTransport.start_oidc(provider)?) } catch { e => {
+                err_msg = .Some(format_error(e))
+                .None
+            } }
+            if started_opt is .Some(started) {
+                m.step = .OidcRedirect { provider: started.provider, authorize_url: started.authorize_url }
+                m.banner = .None
+            } else {
+                m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Failed to start OIDC." })
+            }
+            m
+        }
+        .CompleteOidcCallback { provider, query_or_form, is_form_post } => {
+            let err_msg: Option<str> = .None
+            let snap_opt: Option<AccountSnapshot> = try { .Some(AuthTransport.finish_oidc(provider, query_or_form, is_form_post, m.device_label.clone())?) } catch { e => {
+                err_msg = .Some(format_error(e))
+                .None
+            } }
+            if snap_opt is .Some(snap) {
+                return apply_snapshot(m, snap, .Some(Banner { kind: .Success, message: "Signed in via external provider." }))
+            }
+            m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "OIDC sign-in failed." })
+            m
+        }
+        .RefreshSessions => {
+            if m.session_token.is_empty() {
+                return m
+            }
+            let err_msg: Option<str> = .None
+            let snap_opt: Option<AccountSnapshot> = try { .Some(AuthTransport.load_account(m.session_token.clone())?) } catch { e => {
+                err_msg = .Some(format_error(e))
+                .None
+            } }
+            if snap_opt is .Some(snap) {
+                return apply_snapshot(m, snap, m.banner)
+            }
+            m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Failed to refresh sessions." })
+            m
+        }
+        .RevokeSession { session_id } => {
+            if m.session_token.is_empty() {
+                return m
+            }
+            let err_msg: Option<str> = .None
+            let snap_opt: Option<AccountSnapshot> = try { .Some(AuthTransport.revoke_session(m.session_token.clone(), session_id)?) } catch { e => {
+                err_msg = .Some(format_error(e))
+                .None
+            } }
+            if snap_opt is .Some(snap) {
+                return apply_snapshot(m, snap, .Some(Banner { kind: .Success, message: "Device session revoked." }))
+            }
+            m.banner = .Some(Banner { kind: .Error, message: err_msg ?? "Failed to revoke session." })
+            m
+        }
+        .SignOut => {
+            if !m.session_token.is_empty() {
+                let _ = try { AuthTransport.sign_out(m.session_token.clone())? } catch { _ => () }
+            }
+            m.session_token = ""
+            m.totp_enrollment_uri = .None
+            m.totp_recovery_codes = Vec.new<str>()
+            m.step = .ChooseMethod
+            m.banner = .Some(Banner { kind: .Info, message: "Signed out." })
+            m
+        }
+        .SignOutAll => {
+            if !m.session_token.is_empty() {
+                let _ = try { AuthTransport.sign_out_all(m.session_token.clone())? } catch { _ => () }
+            }
+            m.session_token = ""
+            m.totp_enrollment_uri = .None
+            m.totp_recovery_codes = Vec.new<str>()
+            m.step = .ChooseMethod
+            m.banner = .Some(Banner { kind: .Info, message: "Signed out of all devices." })
+            m
+        }
+    }
+}
