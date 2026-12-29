@@ -5,11 +5,11 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "auth.core", source: .Path { path: "../core" } }
-        Dep { name: "auth.session", source: .Path { path: "../session" } }
-        Dep { name: "auth.otp", source: .Path { path: "../otp" } }
-        Dep { name: "auth.totp", source: .Path { path: "../totp" } }
-        Dep { name: "auth.passkey", source: .Path { path: "../passkey" } }
-        Dep { name: "auth.oidc", source: .Path { path: "../oidc" } }
+        Dep { name: "auth.core" }
+        Dep { name: "auth.session" }
+        Dep { name: "auth.otp" }
+        Dep { name: "auth.totp" }
+        Dep { name: "auth.passkey" }
+        Dep { name: "auth.oidc" }
     ]
 }
