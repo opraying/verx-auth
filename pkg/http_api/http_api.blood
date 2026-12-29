@@ -1,0 +1,703 @@
+/// Native Blood built-in `http` adapter and reusable session middleware for `verx-auth`.
+///
+/// Mount directly into `verx/server/serving` via `http.Exchange.FromApp`:
+///
+/// ```blood
+/// provide {
+///     auth.http_api.AuthApp(cfg),
+///     http.Exchange.FromApp,
+///     serving.Access,
+///     http.WorkerHandler.None,
+///     serving.Always,
+/// } {
+///     serving.serve_on_signals(move server, signals)?
+/// }
+/// ```
+namespace auth.http_api
+
+/// OIDC provider configuration mounted on `/auth/oidc/{provider}/*`.
+pub struct OidcProviderConfig {
+    pub preset: auth.oidc.ProviderPreset
+    pub client_id: str
+    pub redirect_uri: str
+    pub scope_override: Option<str> = .None
+    pub hs256_secret: Option<Vec<u8>> = .None
+    pub require_verified_email: bool = false
+    pub state_ttl_s: i64 = 600
+}
+
+/// Complete configuration for `AuthApp` and `authenticate_http_request`.
+pub struct AuthApiConfig {
+    pub site: auth.core.Site
+    pub session_rules: auth.session.SessionRules = auth.session.SessionRules {}
+    pub otp_rules: auth.otp.OtpRules = auth.otp.OtpRules {}
+    pub otp_key: auth.otp.OtpKey
+    pub key_ring: auth.core.SecretKeyRing
+    pub totp_issuer: str = "verx-auth"
+    pub totp_config: auth.totp.TotpConfig = auth.totp.TotpConfig {}
+    pub totp_recovery_count: u64 = 8u64
+    pub rp_id: str
+    pub origin: str
+    pub passkey_require_uv: bool = false
+    pub oidc_providers: Vec<OidcProviderConfig> = Vec.new<OidcProviderConfig>()
+    pub csrf_enabled: bool = true
+}
+
+/// Format a hardened `__Host-session` Set-Cookie header value (HTTPS).
+pub fn set_session_cookie_header(raw_token: str, max_age_s: i64) -> str {
+    let age = if max_age_s < 0 { 0 } else { max_age_s }
+    "__Host-session=${raw_token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${age}"
+}
+
+/// Format a `__Host-session` clearing Set-Cookie header value (Max-Age=0).
+pub fn clear_session_cookie_header() -> str {
+    "__Host-session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"
+}
+
+/// Format a site-aware Set-Cookie header (`__Host-session; Secure` on HTTPS, `session` on local HTTP).
+pub fn site_set_session_cookie_header(site: auth.core.Site, raw_token: str, max_age_s: i64) -> str {
+    auth.session.format_set_cookie(site, raw_token, max_age_s)
+}
+
+/// Format a site-aware clearing Set-Cookie header (Max-Age=0).
+pub fn site_clear_session_cookie_header(site: auth.core.Site) -> str {
+    auth.session.format_set_cookie(site, "", 0)
+}
+
+/// Reusable session authentication middleware for any Blood `http.Request`.
+///
+/// - Extracts `__Host-session` (or `session` on local HTTP) Cookie OR `Authorization: Bearer`.
+/// - Rejects simultaneous Cookie + Authorization header with `AuthError.AmbiguousCredentials` (400).
+/// - Enforces `auth.session.check_csrf` on mutating requests when `cfg.csrf_enabled` is true (403).
+/// - Validates and touches the session via `auth.session.who` (401 if missing/expired/revoked).
+pub fn authenticate_http_request(
+    req: http.Request,
+    cfg: AuthApiConfig,
+) -> auth.session.ActiveSession needs {
+    auth.session.SessionStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let method = http.method_name(req.method())
+    let cname = auth.session.cookie_name(cfg.site.clone())
+    let cookie_tok: Option<str> = if req.header("cookie") is .Some(hdr) {
+        auth.session.parse_cookie(hdr, cname)
+    } else {
+        .None
+    }
+    let auth_hdr = req.header("authorization")
+    let via_cookie = if cookie_tok is .Some(c) && !c.trim().is_empty() { true } else { false }
+    let tok_opt = auth.session.extract_token(cookie_tok, auth_hdr)?
+    if cfg.csrf_enabled {
+        auth.session.check_csrf(
+            method,
+            req.header("origin"),
+            req.header("sec-fetch-site"),
+            cfg.site.clone(),
+            via_cookie,
+        )?
+    }
+    let tok = tok_opt ?? fail .InvalidCredentials
+    let sess = auth.session.who(tok.clone(), cfg.session_rules.clone())? ?? fail .InvalidCredentials
+    auth.session.ActiveSession {
+        session: sess,
+        token: std.Redacted.new<str>(tok),
+        via_cookie,
+    }
+}
+
+/// Register all `verx-auth` HTTP routes on a Blood `http.RouterBuilder`.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/auth/healthz", 1u32)?
+    // Email OTP
+    b.add(.Post, "/auth/otp/request", 10u32)?
+    b.add(.Post, "/auth/otp/verify", 11u32)?
+    // Sessions
+    b.add(.Get, "/auth/session", 20u32)?
+    b.add(.Get, "/auth/sessions", 21u32)?
+    b.add(.Post, "/auth/sessions/{sessionId}/revoke", 22u32)?
+    b.add(.Post, "/auth/logout", 23u32)?
+    b.add(.Post, "/auth/logout-all", 24u32)?
+    // TOTP MFA
+    b.add(.Post, "/auth/totp/enroll", 30u32)?
+    b.add(.Post, "/auth/totp/verify", 31u32)?
+    b.add(.Post, "/auth/totp/recover", 32u32)?
+    // WebAuthn Passkeys
+    b.add(.Post, "/auth/passkey/register/start", 40u32)?
+    b.add(.Post, "/auth/passkey/register/finish", 41u32)?
+    b.add(.Post, "/auth/passkey/login/start", 42u32)?
+    b.add(.Post, "/auth/passkey/login/finish", 43u32)?
+    // OIDC / Social (supports query and Apple form_post)
+    b.add(.Get, "/auth/oidc/{provider}/start", 50u32)?
+    b.add(.Get, "/auth/oidc/{provider}/callback", 51u32)?
+    b.add(.Post, "/auth/oidc/{provider}/callback", 52u32)?
+}
+
+// --- JSON & HTTP helpers ---
+
+priv fn json_escape(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn q(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn error_code_str(e: auth.core.AuthError) -> str {
+    match e {
+        .InvalidInput { code } => code.clone()
+        .AmbiguousCredentials => "ambiguous_credentials"
+        .InvalidCredentials => "invalid_credentials"
+        .FreshAuthRequired => "fresh_auth_required"
+        .CrossSiteForbidden => "cross_site_forbidden"
+        .AccountLinkConflict => "account_link_conflict"
+        .RateLimited { .. } => "rate_limited"
+        .ConfigurationError { .. } => "configuration_error"
+        .CryptoError { .. } => "crypto_error"
+        .Unavailable { .. } => "unavailable"
+    }
+}
+
+priv fn error_response(e: auth.core.AuthError) -> http.Response {
+    let status = auth.core.AuthError.http_status(e.clone())
+    let code = error_code_str(e.clone())
+    match e {
+        .RateLimited { retry_after_s } => {
+            json_response(status, "{\"ok\":false,\"error\":${q(code)},\"retry_after_s\":${retry_after_s}}")
+                .with_header("Retry-After", "${retry_after_s}")
+        }
+        _ => json_response(status, "{\"ok\":false,\"error\":${q(code)}}")
+    }
+}
+
+priv fn parse_json_object(body: [u8]) -> std.json.Cursor fails { auth.core.AuthError } {
+    let trimmed = std.text.from_utf8_lossy(body).trim().clone()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        fail .InvalidInput { code: "invalid_json" }
+    }
+    let cur = std.json.Cursor.new(body)
+    let _ = cur.opt_str("__probe__") catch { _ => fail .InvalidInput { code: "invalid_json" } }
+    cur
+}
+
+priv fn req_str(cur: std.json.Cursor, key: str) -> str fails { auth.core.AuthError } {
+    let v = cur.opt_str(key.clone()) catch { _ => fail .InvalidInput { code: "invalid_json" } } ?? fail .InvalidInput { code: "missing_${key}" }
+    if v.trim().is_empty() {
+        fail .InvalidInput { code: "empty_${key}" }
+    }
+    v
+}
+
+priv fn opt_str(cur: std.json.Cursor, key: str, default: str) -> str fails { auth.core.AuthError } {
+    let v = cur.opt_str(key) catch { _ => fail .InvalidInput { code: "invalid_json" } }
+    v ?? default
+}
+
+priv fn opt_bool(cur: std.json.Cursor, key: str, default: bool) -> bool fails { auth.core.AuthError } {
+    cur.bool_or(key, default) catch { _ => fail .InvalidInput { code: "invalid_json" } }
+}
+
+priv fn path_has_traversal(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path.clone())
+    low.contains("..") || low.contains("%2e") || low.contains("%2f") || low.contains("%5c") || low.contains("\\")
+}
+
+priv fn split_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for part in path.split("/") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn find_oidc_provider(cfg: AuthApiConfig, name: str) -> Option<OidcProviderConfig> {
+    for p in cfg.oidc_providers {
+        if p.preset.name == name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn passkey_rules(cfg: AuthApiConfig) -> auth.passkey.PasskeyRules {
+    auth.passkey.PasskeyRules {
+        rp_id: cfg.rp_id.clone(),
+        expected_origin: cfg.origin.clone(),
+        require_uv: cfg.passkey_require_uv,
+    }
+}
+
+priv fn extract_jwt_kid(jwt: str) -> Option<str> {
+    let dot = jwt.find(".") catch { _ => return .None }
+    let hdr_b64 = jwt[0..dot].clone()
+    let hdr_bytes = auth.core.b64url_decode(hdr_b64) catch { _ => return .None }
+    let cur = std.json.Cursor.new(hdr_bytes.view_of())
+    cur.opt_str("kid") catch { _ => .None }
+}
+
+// --- Route handlers ---
+
+priv fn handle_otp_request(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.otp.OtpStore,
+    auth.otp.MailSender,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let cur = parse_json_object(req.body_bytes())?
+    let email = req_str(cur.clone(), "email")?
+    let before_ticket = opt_str(cur.clone(), "before_ticket", "")?
+    let source = req.header("x-forwarded-for") ?? opt_str(cur, "source", "direct")?
+    let ticket = auth.otp.ask(email, source, before_ticket, cfg.otp_rules, cfg.otp_key)?
+    json_response(200u16, "{\"ok\":true,\"ticket_id\":${q(ticket.expose().to_owned())},\"ttl_s\":${cfg.otp_rules.ttl}}")
+}
+
+priv fn handle_otp_verify(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.otp.OtpStore,
+    auth.otp.AccountStore,
+    auth.session.SessionStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let cur = parse_json_object(req.body_bytes())?
+    let ticket = req_str(cur.clone(), "ticket_id")?
+    let code = req_str(cur.clone(), "code")?
+    let device = opt_str(cur.clone(), "device", req.header("user-agent") ?? "unknown")?
+    let return_token = opt_bool(cur, "return_token", false)?
+    let verified = auth.otp.prove(ticket, code, cfg.otp_rules, cfg.otp_key)?
+    let raw_tok = auth.session.start(verified.user_id.clone(), device, "", cfg.session_rules.clone())?
+    let tok_str = raw_tok.expose().to_owned()
+    let cookie_hdr = site_set_session_cookie_header(cfg.site, tok_str.clone(), cfg.session_rules.longest)
+    let is_new_str = if verified.is_new_user { "true" } else { "false" }
+    let body = if return_token {
+        "{\"ok\":true,\"user_id\":${q(verified.user_id)},\"email\":${q(verified.email)},\"is_new_user\":${is_new_str},\"token\":${q(tok_str)}}"
+    } else {
+        "{\"ok\":true,\"user_id\":${q(verified.user_id)},\"email\":${q(verified.email)},\"is_new_user\":${is_new_str}}"
+    }
+    json_response(200u16, body).with_header("Set-Cookie", cookie_hdr)
+}
+
+priv fn handle_get_session(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.otp.AccountStore,
+    auth.totp.TotpStore,
+    auth.passkey.PasskeyStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req, cfg)?
+    let s = active.session
+    let email = if auth.otp.AccountStore.get_by_id(s.user_id.clone())? is .Some(acct) {
+        acct.email
+    } else {
+        ""
+    }
+    let totp_rec = auth.totp.TotpStore.get(s.user_id.clone())?
+    let totp_enabled = if totp_rec is .Some(_) { true } else { false }
+    let recovery_left: u64 = if totp_rec is .Some(tr) { tr.recovery_hashes.len() } else { 0u64 }
+    let passkey_count = auth.passkey.PasskeyStore.count_for_user(s.user_id.clone())?
+    let fresh_s = if s.fresh { "true" } else { "false" }
+    let totp_s = if totp_enabled { "true" } else { "false" }
+    json_response(
+        200u16,
+        "{\"ok\":true,\"user_id\":${q(s.user_id)},\"email\":${q(email)},\"device\":${q(s.device)},\"created_at\":${s.created_at},\"last_seen\":${s.last_seen},\"fresh_since\":${s.fresh_since},\"fresh\":${fresh_s},\"totp_enabled\":${totp_s},\"passkey_count\":${passkey_count},\"recovery_codes_remaining\":${recovery_left}}",
+    )
+}
+
+priv fn handle_list_sessions(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req, cfg.clone())?
+    let list = auth.session.list_active(
+        active.session.user_id,
+        active.token.expose().to_owned(),
+        cfg.session_rules,
+    )?
+    let b = std.text.Builder.new()
+    b.push_str("{\"ok\":true,\"sessions\":[")
+    let first = true
+    for item in list {
+        if !first {
+            b.push_str(",")
+        }
+        first = false
+        let fresh_s = if item.fresh { "true" } else { "false" }
+        let cur_s = if item.is_current { "true" } else { "false" }
+        b.push_str("{\"session_id\":${q(item.session_id)},\"device\":${q(item.device)},\"created_at\":${item.created_at},\"last_seen\":${item.last_seen},\"fresh_since\":${item.fresh_since},\"fresh\":${fresh_s},\"is_current\":${cur_s}}")
+    }
+    b.push_str("]}")
+    json_response(200u16, b.finish())
+}
+
+priv fn handle_revoke_session(req: http.Request, cfg: AuthApiConfig, session_id: str) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req, cfg)?
+    let revoked = auth.session.revoke_by_id(active.session.user_id, session_id)?
+    if !revoked {
+        return json_response(404u16, "{\"ok\":false,\"error\":\"session_not_found\"}")
+    }
+    json_response(200u16, "{\"ok\":true,\"revoked\":true}")
+}
+
+priv fn handle_logout(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req, cfg.clone())?
+    auth.session.end(active.token.expose().to_owned())?
+    let clear_hdr = site_clear_session_cookie_header(cfg.site)
+    json_response(200u16, "{\"ok\":true}").with_header("Set-Cookie", clear_hdr)
+}
+
+priv fn handle_logout_all(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req, cfg.clone())?
+    auth.session.end_all(active.session.user_id)?
+    let clear_hdr = site_clear_session_cookie_header(cfg.site)
+    json_response(200u16, "{\"ok\":true}").with_header("Set-Cookie", clear_hdr)
+}
+
+priv fn handle_totp_enroll(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.otp.AccountStore,
+    auth.totp.TotpStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req, cfg.clone())?
+    let s = active.session
+    let account_label = if auth.otp.AccountStore.get_by_id(s.user_id.clone())? is .Some(acct) {
+        acct.email
+    } else {
+        s.user_id.clone()
+    }
+    let res = auth.totp.enroll(
+        s.user_id,
+        cfg.totp_issuer,
+        account_label,
+        cfg.key_ring,
+        cfg.totp_config,
+        cfg.totp_recovery_count,
+    )?
+    let b = std.text.Builder.new()
+    b.push_str("{\"ok\":true,\"uri\":${q(res.uri)},\"secret_base32\":${q(res.secret_base32)},\"recovery_codes\":[")
+    let first = true
+    for c in res.recovery_codes {
+        if !first {
+            b.push_str(",")
+        }
+        first = false
+        b.push_str(q(c))
+    }
+    b.push_str("]}")
+    json_response(200u16, b.finish())
+}
+
+priv fn handle_totp_verify(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.totp.TotpStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req.clone(), cfg.clone())?
+    let cur = parse_json_object(req.body_bytes())?
+    let code = req_str(cur, "code")?
+    let step = auth.totp.verify_enrolled(
+        active.session.user_id,
+        code,
+        cfg.key_ring,
+        cfg.totp_config.skew,
+    )?
+    let elevated = auth.session.elevate(active.token.expose().to_owned(), cfg.session_rules)?
+    json_response(200u16, "{\"ok\":true,\"accepted_step\":${step},\"fresh\":true,\"fresh_since\":${elevated.fresh_since}}")
+}
+
+priv fn handle_totp_recover(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.totp.TotpStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req.clone(), cfg.clone())?
+    let cur = parse_json_object(req.body_bytes())?
+    let code = req_str(cur, "code")?
+    auth.totp.verify_recovery_code(active.session.user_id, code)?
+    let elevated = auth.session.elevate(active.token.expose().to_owned(), cfg.session_rules)?
+    json_response(200u16, "{\"ok\":true,\"recovered\":true,\"fresh\":true,\"fresh_since\":${elevated.fresh_since}}")
+}
+
+priv fn handle_passkey_register_start(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.core.NonceStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req, cfg.clone())?
+    let ch = auth.passkey.begin_registration(active.session.user_id, passkey_rules(cfg.clone()))?
+    json_response(200u16, "{\"ok\":true,\"challenge\":${q(ch.expose().to_owned())},\"rp_id\":${q(cfg.rp_id)}}")
+}
+
+priv fn handle_passkey_register_finish(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.session.SessionStore,
+    auth.passkey.PasskeyStore,
+    auth.core.NonceStore,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let active = authenticate_http_request(req.clone(), cfg.clone())?
+    let cur = parse_json_object(req.body_bytes())?
+    let cd_b64 = req_str(cur.clone(), "client_data_json_b64")?
+    let ad_b64 = req_str(cur, "authenticator_data_b64")?
+    let cd = auth.core.b64url_decode(cd_b64)?
+    let ad = auth.core.b64url_decode(ad_b64)?
+    let rec = auth.passkey.finish_registration(
+        active.session.user_id,
+        cd.view_of(),
+        ad.view_of(),
+        passkey_rules(cfg),
+    )?
+    json_response(200u16, "{\"ok\":true,\"credential_id\":${q(rec.credential_id)},\"sign_count\":${rec.sign_count}}")
+}
+
+priv fn handle_passkey_login_start(cfg: AuthApiConfig) -> http.Response needs {
+    auth.core.NonceStore,
+} fails { auth.core.AuthError } {
+    let ch = auth.passkey.begin_authentication(passkey_rules(cfg.clone()))?
+    json_response(200u16, "{\"ok\":true,\"challenge\":${q(ch.expose().to_owned())},\"rp_id\":${q(cfg.rp_id)}}")
+}
+
+priv fn handle_passkey_login_finish(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
+    auth.passkey.PasskeyStore,
+    auth.passkey.SignatureVerifier,
+    auth.session.SessionStore,
+    auth.core.NonceStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { auth.core.AuthError } {
+    let cur = parse_json_object(req.body_bytes())?
+    let cred_id = req_str(cur.clone(), "credential_id")?
+    let cd_b64 = req_str(cur.clone(), "client_data_json_b64")?
+    let ad_b64 = req_str(cur.clone(), "authenticator_data_b64")?
+    let sig_b64 = req_str(cur.clone(), "signature_b64")?
+    let device = opt_str(cur.clone(), "device", req.header("user-agent") ?? "passkey-device")?
+    let return_token = opt_bool(cur, "return_token", false)?
+    let cd = auth.core.b64url_decode(cd_b64)?
+    let ad = auth.core.b64url_decode(ad_b64)?
+    let sig = auth.core.b64url_decode(sig_b64)?
+    let asserted = auth.passkey.finish_authentication(
+        cred_id,
+        cd.view_of(),
+        ad.view_of(),
+        sig.view_of(),
+        passkey_rules(cfg.clone()),
+    )?
+    let raw_tok = auth.session.start(asserted.user_id.clone(), device, "", cfg.session_rules.clone())?
+    let tok_str = raw_tok.expose().to_owned()
+    let cookie_hdr = site_set_session_cookie_header(cfg.site, tok_str.clone(), cfg.session_rules.longest)
+    let uv_s = if asserted.user_verified { "true" } else { "false" }
+    let body = if return_token {
+        "{\"ok\":true,\"user_id\":${q(asserted.user_id)},\"credential_id\":${q(asserted.credential_id)},\"sign_count\":${asserted.sign_count},\"user_verified\":${uv_s},\"token\":${q(tok_str)}}"
+    } else {
+        "{\"ok\":true,\"user_id\":${q(asserted.user_id)},\"credential_id\":${q(asserted.credential_id)},\"sign_count\":${asserted.sign_count},\"user_verified\":${uv_s}}"
+    }
+    json_response(200u16, body).with_header("Set-Cookie", cookie_hdr)
+}
+
+priv fn handle_oidc_start(cfg: AuthApiConfig, provider: str) -> http.Response needs {
+    auth.core.NonceStore,
+    auth.core.Entropy,
+} fails { auth.core.AuthError } {
+    let p = find_oidc_provider(cfg, provider.clone()) ?? return json_response(404u16, "{\"ok\":false,\"error\":\"unknown_provider\"}")
+    let started = auth.oidc.begin_authorization(
+        p.preset,
+        p.client_id,
+        p.redirect_uri,
+        p.scope_override,
+        p.state_ttl_s,
+    )?
+    json_response(
+        200u16,
+        "{\"ok\":true,\"provider\":${q(provider)},\"authorization_url\":${q(started.authorization_url)},\"state\":${q(started.state.expose().to_owned())},\"nonce\":${q(started.nonce.expose().to_owned())},\"code_challenge\":${q(started.code_challenge)}}",
+    )
+}
+
+priv fn handle_oidc_callback(
+    req: http.Request,
+    cfg: AuthApiConfig,
+    provider: str,
+    is_post: bool,
+) -> http.Response needs {
+    auth.core.NonceStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+    auth.oidc.JwsVerifier,
+    auth.oidc.JwksCache,
+    auth.otp.AccountStore,
+    auth.session.SessionStore,
+} fails { auth.core.AuthError } {
+    let p = find_oidc_provider(cfg.clone(), provider.clone()) ?? return json_response(404u16, "{\"ok\":false,\"error\":\"unknown_provider\"}")
+    let cb = if is_post {
+        let body_str = std.text.from_utf8_lossy(req.body_bytes())
+        auth.oidc.parse_form_post_callback(body_str, p.preset.name.clone(), p.client_id.clone(), p.redirect_uri.clone())?
+    } else {
+        let raw_query = std.text.from_utf8_lossy(req.query())
+        auth.oidc.parse_query_callback(raw_query, p.preset.name.clone(), p.client_id.clone(), p.redirect_uri.clone())?
+    }
+    if cb.id_token is .Some(jwt) {
+        let jwk: Option<auth.oidc.Jwk> = if extract_jwt_kid(jwt.clone()) is .Some(kid) {
+            auth.oidc.JwksCache.find_key(p.preset.issuer.clone(), kid)
+        } else {
+            .None
+        }
+        let opts = auth.oidc.IdTokenVerifyOptions {
+            provider_name: p.preset.name.clone(),
+            expected_issuer: p.preset.issuer.clone(),
+            expected_client_id: p.client_id.clone(),
+            require_nonce: true,
+            require_verified_email: p.require_verified_email,
+        }
+        let claims = auth.oidc.verify_id_token(jwt, jwk, p.hs256_secret, opts)?
+        let email = claims.email ?? (if cb.apple_user is .Some(au) { au.email ?? "" } else { "" })
+        let existing_uid = auth.oidc.resolve_oidc_account(p.preset.name.clone(), claims.sub.clone(), email.clone())?
+        let user_id = if existing_uid is .Some(uid) {
+            uid
+        } else {
+            let now = auth.core.WallClock.now_s()
+            let new_uid = "usr_${auth.core.sha256_hex("${p.preset.name}|${claims.sub}")[0..16u64]}"
+            let _ = auth.otp.AccountStore.create_email_account(new_uid.clone(), email.clone(), now)?
+            auth.otp.AccountStore.link_external_explicit(new_uid.clone(), p.preset.name.clone(), claims.sub.clone())?
+            new_uid
+        }
+        let device = req.header("user-agent") ?? "oidc-${provider}"
+        let raw_tok = auth.session.start(user_id.clone(), device, "", cfg.session_rules.clone())?
+        let tok_str = raw_tok.expose().to_owned()
+        let cookie_hdr = site_set_session_cookie_header(cfg.site, tok_str, cfg.session_rules.longest)
+        return json_response(
+            200u16,
+            "{\"ok\":true,\"provider\":${q(provider)},\"user_id\":${q(user_id)},\"subject\":${q(claims.sub)},\"email\":${q(email)},\"has_id_token\":true}",
+        ).with_header("Set-Cookie", cookie_hdr)
+    }
+    json_response(
+        200u16,
+        "{\"ok\":true,\"provider\":${q(provider)},\"code\":${q(cb.code)},\"state\":${q(cb.state)},\"has_id_token\":false}",
+    )
+}
+
+/// Dispatch any Blood `http.Request` against the `verx-auth` HTTP router.
+pub fn handle_http_request(cfg: AuthApiConfig, mut req: http.Request) -> http.Response needs {
+    auth.core.Entropy,
+    auth.core.WallClock,
+    auth.core.NonceStore,
+    auth.session.SessionStore,
+    auth.otp.OtpStore,
+    auth.otp.AccountStore,
+    auth.otp.MailSender,
+    auth.totp.TotpStore,
+    auth.passkey.PasskeyStore,
+    auth.passkey.SignatureVerifier,
+    auth.oidc.JwsVerifier,
+    auth.oidc.JwksCache,
+} {
+    let method = http.method_name(req.method())
+    let path = std.text.from_utf8_lossy(req.path())
+    if path_has_traversal(path.clone()) {
+        return json_response(400u16, "{\"ok\":false,\"error\":\"invalid_path\"}")
+    }
+    let segs = split_segments(path)
+    if segs.len() < 2u64 || segs[0] != "auth" {
+        return json_response(404u16, "{\"ok\":false,\"error\":\"not_found\"}")
+    }
+
+    let result: http.Response = if method == "GET" && segs.len() == 2u64 && segs[1] == "healthz" {
+        json_response(200u16, "{\"ok\":true,\"service\":\"verx-auth\",\"version\":\"0.2.0\"}")
+    } else if method == "POST" && segs.len() == 3u64 && segs[1] == "otp" && segs[2] == "request" {
+        handle_otp_request(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 3u64 && segs[1] == "otp" && segs[2] == "verify" {
+        handle_otp_verify(req, cfg) catch { e => error_response(e) }
+    } else if method == "GET" && segs.len() == 2u64 && segs[1] == "session" {
+        handle_get_session(req, cfg) catch { e => error_response(e) }
+    } else if method == "GET" && segs.len() == 2u64 && segs[1] == "sessions" {
+        handle_list_sessions(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 4u64 && segs[1] == "sessions" && segs[3] == "revoke" {
+        handle_revoke_session(req, cfg, segs[2].clone()) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 2u64 && segs[1] == "logout" {
+        handle_logout(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 2u64 && segs[1] == "logout-all" {
+        handle_logout_all(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 3u64 && segs[1] == "totp" && segs[2] == "enroll" {
+        handle_totp_enroll(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 3u64 && segs[1] == "totp" && segs[2] == "verify" {
+        handle_totp_verify(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 3u64 && segs[1] == "totp" && segs[2] == "recover" {
+        handle_totp_recover(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 4u64 && segs[1] == "passkey" && segs[2] == "register" && segs[3] == "start" {
+        handle_passkey_register_start(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 4u64 && segs[1] == "passkey" && segs[2] == "register" && segs[3] == "finish" {
+        handle_passkey_register_finish(req, cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 4u64 && segs[1] == "passkey" && segs[2] == "login" && segs[3] == "start" {
+        handle_passkey_login_start(cfg) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 4u64 && segs[1] == "passkey" && segs[2] == "login" && segs[3] == "finish" {
+        handle_passkey_login_finish(req, cfg) catch { e => error_response(e) }
+    } else if method == "GET" && segs.len() == 4u64 && segs[1] == "oidc" && segs[3] == "start" {
+        handle_oidc_start(cfg, segs[2].clone()) catch { e => error_response(e) }
+    } else if method == "GET" && segs.len() == 4u64 && segs[1] == "oidc" && segs[3] == "callback" {
+        handle_oidc_callback(req, cfg, segs[2].clone(), false) catch { e => error_response(e) }
+    } else if method == "POST" && segs.len() == 4u64 && segs[1] == "oidc" && segs[3] == "callback" {
+        handle_oidc_callback(req, cfg, segs[2].clone(), true) catch { e => error_response(e) }
+    } else {
+        json_response(404u16, "{\"ok\":false,\"error\":\"not_found\"}")
+    }
+    result
+}
+
+/// Native `http.App` layer wrapping `verx-auth`, ready for `http.Exchange.FromApp` and `verx/server/serving`.
+pub layer AuthApp(cfg: AuthApiConfig): http.App needs {
+    auth.core.Entropy,
+    auth.core.WallClock,
+    auth.core.NonceStore,
+    auth.session.SessionStore,
+    auth.otp.OtpStore,
+    auth.otp.AccountStore,
+    auth.otp.MailSender,
+    auth.totp.TotpStore,
+    auth.passkey.PasskeyStore,
+    auth.passkey.SignatureVerifier,
+    auth.oidc.JwsVerifier,
+    auth.oidc.JwksCache,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_http_request(cfg.clone(), mut req)
+    }
+}

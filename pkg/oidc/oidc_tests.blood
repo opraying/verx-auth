@@ -93,3 +93,49 @@ test "OIDC discovery + Apple form_post + ES256 client_secret + EdDSA ID token + 
         }
     }
 }
+
+test "oidc_discovery_rejects_issuer_mismatch_and_non_https_endpoints" {
+    let bad_iss = "{\"issuer\":\"https://evil.example\",\"authorization_endpoint\":\"https://evil.example/auth\",\"token_endpoint\":\"https://evil.example/tok\",\"jwks_uri\":\"https://evil.example/jwks\"}"
+    let iss_err = false
+    let _ = parse_discovery(std.bytes.of_str(bad_iss).view_of(), "https://accounts.google.com") catch { _ => {
+        iss_err = true
+        DiscoveryDoc { issuer: "", authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: .None }
+    } }
+    assert(iss_err)
+
+    let http_jwks = "{\"issuer\":\"https://accounts.google.com\",\"authorization_endpoint\":\"https://accounts.google.com/auth\",\"token_endpoint\":\"https://accounts.google.com/tok\",\"jwks_uri\":\"http://accounts.google.com/jwks\"}"
+    let https_err = false
+    let _ = parse_discovery(std.bytes.of_str(http_jwks).view_of(), "https://accounts.google.com") catch { _ => {
+        https_err = true
+        DiscoveryDoc { issuer: "", authorization_endpoint: "", token_endpoint: "", jwks_uri: "", userinfo_endpoint: .None }
+    } }
+    assert(https_err)
+}
+
+test "oidc_jwks_cache_control_ttl_clamping_and_no_store" {
+    assert(compute_jwks_ttl("public, max-age=10", 60, 86_400) == 60)
+    assert(compute_jwks_ttl("public, s-maxage=999999", 60, 86_400) == 86_400)
+    assert(compute_jwks_ttl("public, max-age=600", 60, 86_400) == 600)
+    assert(compute_jwks_ttl("no-store, max-age=600", 60, 86_400) == 0)
+    assert(compute_jwks_ttl("no-cache", 60, 86_400) == 0)
+}
+
+test "oidc_query_callback_consumes_state_once" {
+    provide { auth.core.Entropy.Deterministic(305u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide { auth.core.WallClock.FromTestClock } {
+            provide { auth.core.NonceStore.Memory } {
+                let preset = google_preset()
+                let started = begin_authorization(preset, "google-cid", "https://app.example.com/cb", .None, 300)?
+                let q = "code=g_code_1&state=${started.state.expose()}"
+                let cb = parse_query_callback(q.clone(), "google", "google-cid", "https://app.example.com/cb")?
+                assert(cb.code == "g_code_1")
+                let replayed = false
+                let _ = parse_query_callback(q, "google", "google-cid", "https://app.example.com/cb") catch { e => {
+                    replayed = e == .InvalidCredentials
+                    CallbackParams { code: "", state: "", id_token: .None, apple_user: .None }
+                } }
+                assert(replayed)
+            }
+        }
+    }
+}

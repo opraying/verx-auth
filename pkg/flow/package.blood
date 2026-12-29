@@ -1,0 +1,14 @@
+/// auth.flow — Pure Elm-style sign-in & account security state machine (caps: []) for verx GUI apps.
+Package {
+    name: "auth.flow"
+    version: "0.2.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core", source: .Path { path: "../core" } }
+        Dep { name: "auth.session", source: .Path { path: "../session" } }
+        Dep { name: "auth.otp", source: .Path { path: "../otp" } }
+        Dep { name: "auth.totp", source: .Path { path: "../totp" } }
+        Dep { name: "auth.passkey", source: .Path { path: "../passkey" } }
+        Dep { name: "auth.oidc", source: .Path { path: "../oidc" } }
+    ]
+}

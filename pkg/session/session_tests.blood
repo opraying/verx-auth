@@ -77,3 +77,59 @@ test "session_transport_csrf_and_ambiguous_credentials" {
         }
     }
 }
+
+test "session_list_active_and_revoke_by_id_enforces_user_ownership" {
+    let rules = SessionRules {}
+    provide { auth.core.Entropy.Deterministic(301u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, SessionStore.Memory } {
+            let t_a1 = start("usr_a", "Mac", "", rules.clone())?.expose().to_owned()
+            let t_a2 = start("usr_a", "iPhone", "", rules.clone())?.expose().to_owned()
+            let t_b1 = start("usr_b", "Linux", "", rules.clone())?.expose().to_owned()
+
+            let list_a = list_active("usr_a", t_a1.clone(), rules.clone())?
+            assert(list_a.len() == 2u64)
+            let other_id = ""
+            for s in list_a {
+                if !s.is_current { other_id = s.session_id.clone() }
+            }
+            assert(!other_id.is_empty())
+
+            // usr_b cannot revoke usr_a's session
+            assert(!revoke_by_id("usr_b", other_id.clone())?)
+            assert(who(t_a2.clone(), rules.clone())? is .Some(_))
+
+            // usr_a can revoke its own other session
+            assert(revoke_by_id("usr_a", other_id)?)
+            assert(who(t_a2, rules.clone())? is .None)
+            assert(who(t_b1, rules)? is .Some(_))
+        }
+    }
+}
+
+test "session_parse_cookie_multi_value_and_quoted" {
+    let hdr = "theme=dark; __Host-session=\"tok_abc_123\"; foo=bar=baz"
+    assert(parse_cookie(hdr.clone(), "__Host-session") == .Some("tok_abc_123"))
+    assert(parse_cookie(hdr.clone(), "foo") == .Some("bar=baz"))
+    assert(parse_cookie(hdr.clone(), "missing") == .None)
+    assert(parse_cookie(hdr, "") == .None)
+}
+
+test "session_require_session_and_require_fresh_guards" {
+    let stale = Session {
+        user_id: "usr_1",
+        device: "Web",
+        created_at: 100,
+        last_seen: 200,
+        fresh_since: 100,
+        fresh: false,
+    }
+    let ok = require_session(.Some(stale.clone()))?
+    assert(ok.user_id == "usr_1")
+
+    let got_fresh_err = false
+    let _ = require_fresh(.Some(stale)) catch { e => {
+        got_fresh_err = e == .FreshAuthRequired
+        Session { user_id: "", device: "", created_at: 0, last_seen: 0, fresh_since: 0, fresh: false }
+    } }
+    assert(got_fresh_err)
+}

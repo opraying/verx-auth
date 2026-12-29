@@ -1,5 +1,12 @@
 namespace auth.session
 
+/// Verified active session with its original credential token and transport channel.
+pub struct ActiveSession {
+    pub session: Session
+    pub token: std.Redacted<str>
+    pub via_cookie: bool
+}
+
 /// Extracted credential info for one HTTP request.
 pub struct AuthenticatedRequest {
     pub session: Option<Session>

@@ -455,6 +455,8 @@ pub shareable service PasskeyStore {
     /// Atomic compare-and-swap for sign_count. Returns true if updated, false on mismatch.
     fn update_sign_count_cas(credential_id: str, expected_old: u32, new_count: u32) -> bool fails { auth.core.AuthError }
     fn delete(credential_id: str) fails { auth.core.AuthError }
+    /// Count registered passkeys for user_id.
+    fn count_for_user(user_id: str) -> u64 fails { auth.core.AuthError }
 }
 
 /// Pure in-memory PasskeyStore layer enforcing unique credential_id and atomic signCount CAS.
@@ -526,6 +528,18 @@ pub layer PasskeyStore.Memory: PasskeyStore {
                 }
             }
             xs = kept
+        }
+    }
+
+    fn count_for_user(user_id: str) -> u64 fails { auth.core.AuthError } {
+        std.sync.Shared.with_mutex(rows) { xs =>
+            let n: u64 = 0u64
+            for r in xs {
+                if r.user_id == user_id {
+                    n = n + 1u64
+                }
+            }
+            n
         }
     }
 }

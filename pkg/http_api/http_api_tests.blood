@@ -1,0 +1,472 @@
+namespace auth.http_api
+
+priv fn build_wire_request(raw: str) -> http.Request fails { http.Rejected } {
+    let rx_vec = std.bytes.of_str(raw.clone())
+    let rx = std.bytes.Bytes.from_vec(move rx_vec)
+    let raw_bytes = std.bytes.of_str(raw)
+    let sep_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 3u64 < raw_bytes.len() {
+        if raw_bytes[i] == '\r' && raw_bytes[i + 1u64] == '\n' && raw_bytes[i + 2u64] == '\r' && raw_bytes[i + 3u64] == '\n' {
+            sep_idx = i + 4u64
+            break
+        }
+        i = i + 1u64
+    }
+    let head = http.parse_head(raw_bytes.view_of(), sep_idx)?
+    let body_len = raw_bytes.len() - sep_idx
+    let wire = http.WireRequest {
+        head,
+        body: std.bytes.Span { off: sep_idx.to_u32(), len: body_len.to_u32() },
+    }
+    http.Request.from_wire(wire, move rx)
+}
+
+priv fn post_wire(path: str, headers_extra: str, body: str) -> http.Request fails { http.Rejected } {
+    let blen = std.bytes.of_str(body.clone()).len()
+    let raw = "POST ${path} HTTP/1.1\r\nHost: app.example.com\r\nContent-Type: application/json\r\nContent-Length: ${blen}\r\n${headers_extra}\r\n${body}"
+    build_wire_request(raw)?
+}
+
+priv fn get_wire(path: str, headers_extra: str) -> http.Request fails { http.Rejected } {
+    let raw = "GET ${path} HTTP/1.1\r\nHost: app.example.com\r\n${headers_extra}\r\n"
+    build_wire_request(raw)?
+}
+
+priv fn test_cfg() -> AuthApiConfig fails { auth.core.AuthError } {
+    let site = auth.core.Site.of("https://app.example.com")?
+    let otp_key = auth.otp.OtpKey.from_bytes(std.crypto.sha256(std.bytes.of_str("http-api-otp-key").view_of()))?
+    let ring = auth.core.SecretKeyRing.new("k1", std.crypto.sha256(std.bytes.of_str("http-api-ring-k1").view_of()))?
+    let providers: Vec<OidcProviderConfig> = Vec.new<OidcProviderConfig>()
+    providers.push(OidcProviderConfig {
+        preset: auth.oidc.apple_preset(),
+        client_id: "com.verx.app",
+        redirect_uri: "https://app.example.com/auth/oidc/apple/callback",
+    })
+    AuthApiConfig {
+        site,
+        otp_key,
+        key_ring: ring,
+        rp_id: "app.example.com",
+        origin: "https://app.example.com",
+        oidc_providers: providers,
+    }
+}
+
+priv fn extract_cookie_token(set_cookie: str, name: str) -> str {
+    let prefix = "${name}="
+    let idx = set_cookie.find(prefix.clone()) catch { _ => return "" }
+    let start = idx + prefix.len()
+    let rest = set_cookie[start..set_cookie.len()].clone()
+    let semi = rest.find(";") catch { _ => rest.len() }
+    rest[0..semi].clone()
+}
+
+priv fn json_field(body: str, key: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    (cur.opt_str(key) catch { _ => .None }) ?? ""
+}
+
+priv fn build_auth_data(rp_id: str, flags: u8, sign_count: u32, cred_id: [u8], cose_key: [u8]) -> Vec<u8> {
+    let rp_hash: [u8; 32] = std.crypto.sha256(std.bytes.of_str(rp_id).view_of())
+    let out: Vec<u8> = Vec.new<u8>()
+    for b in rp_hash { out.push(b) }
+    out.push(flags)
+    out.push(((sign_count >> 24u32) & 0xFFu32).to_u8())
+    out.push(((sign_count >> 16u32) & 0xFFu32).to_u8())
+    out.push(((sign_count >> 8u32) & 0xFFu32).to_u8())
+    out.push((sign_count & 0xFFu32).to_u8())
+    if (flags & 0x40u8) != 0u8 {
+        let i: u64 = 0u64
+        while i < 16u64 { out.push(0u8); i = i + 1u64 }
+        let clen = cred_id.len()
+        out.push(((clen >> 8u64) & 0xFFu64).to_u8())
+        out.push((clen & 0xFFu64).to_u8())
+        for b in cred_id { out.push(b) }
+        for b in cose_key { out.push(b) }
+    }
+    out
+}
+
+priv fn sign_ed25519_jwt(seed: [u8; 32], kid: str, payload_json: str) -> str {
+    let header = "{\"alg\":\"EdDSA\",\"kid\":\"${kid}\",\"typ\":\"JWT\"}"
+    let h_b64 = auth.core.b64url_encode(std.bytes.of_str(header).view_of())
+    let p_b64 = auth.core.b64url_encode(std.bytes.of_str(payload_json).view_of())
+    let input = "${h_b64}.${p_b64}"
+    let sig = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(input).view_of())
+    let s_b64 = auth.core.b64url_encode(sig[..])
+    "${input}.${s_b64}"
+}
+
+test "register_routes compiles cleanly on Blood http.RouterBuilder without conflicts" {
+    let b = http.RouterBuilder.new()
+    register_routes(mut b)?
+    let router = b.compile()?
+    assert(router.len() >= 18u64)
+}
+
+test "cookie header helpers emit hardened __Host-session attributes" {
+    let set_hdr = set_session_cookie_header("tok123", 3600)
+    assert(set_hdr == "__Host-session=tok123; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600")
+    let clr_hdr = clear_session_cookie_header()
+    assert(clr_hdr == "__Host-session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0")
+}
+
+test "AuthApp serves /auth/healthz with application/json and Cache-Control: no-store" {
+    let cfg = test_cfg()?
+    provide { auth.core.Entropy.Deterministic(1u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                provide { AuthApp(cfg) } {
+                    let req = get_wire("/auth/healthz", "")?
+                    let resp = http.App.handle(mut req)
+                    assert(resp.status == 200u16)
+                    assert(resp.content_type == "application/json")
+                    assert(resp.header("Cache-Control") == .Some("no-store"))
+                    let body = std.text.from_utf8_lossy(resp.body.as_bytes())
+                    assert(body.contains("\"ok\":true"))
+                    assert(body.contains("\"version\":\"0.2.0\""))
+                }
+            }
+        }
+    }
+}
+
+test "AuthApp OTP request -> verify -> Set-Cookie -> session/sessions -> CSRF block -> logout" {
+    let cfg = test_cfg()?
+    provide { auth.core.Entropy.Deterministic(10u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                provide { AuthApp(cfg) } {
+                    // 1. Request OTP
+                    let r1 = post_wire("/auth/otp/request", "", "{\"email\":\"alice@example.com\"}")?
+                    let resp1 = http.App.handle(mut r1)
+                    assert(resp1.status == 200u16)
+                    assert(resp1.header("Cache-Control") == .Some("no-store"))
+                    let ticket = json_field(std.text.from_utf8_lossy(resp1.body.as_bytes()), "ticket_id")
+                    assert(!ticket.is_empty())
+                    let code = auth.otp.MailBox.last_code("alice@example.com") ?? ""
+                    assert(code.len() == 6u64)
+
+                    // 2. Verify OTP -> issues Set-Cookie: __Host-session=...
+                    let r2 = post_wire("/auth/otp/verify", "", "{\"ticket_id\":\"${ticket}\",\"code\":\"${code}\",\"device\":\"MacBook\"}")?
+                    let resp2 = http.App.handle(mut r2)
+                    assert(resp2.status == 200u16)
+                    let set_cookie = resp2.header("Set-Cookie") ?? ""
+                    assert(set_cookie.starts_with("__Host-session="))
+                    assert(set_cookie.contains("HttpOnly"))
+                    assert(set_cookie.contains("Secure"))
+                    let tok = extract_cookie_token(set_cookie, "__Host-session")
+                    assert(tok.len() == 43u64)
+
+                    // 3. GET /auth/session with Cookie
+                    let r3 = get_wire("/auth/session", "Cookie: __Host-session=${tok}\r\n")?
+                    let resp3 = http.App.handle(mut r3)
+                    assert(resp3.status == 200u16)
+                    let b3 = std.text.from_utf8_lossy(resp3.body.as_bytes())
+                    assert(b3.contains("\"email\":\"alice@example.com\""))
+                    assert(b3.contains("\"fresh\":true"))
+
+                    // 4. GET /auth/sessions omits token_hash
+                    let r4 = get_wire("/auth/sessions", "Cookie: __Host-session=${tok}\r\n")?
+                    let resp4 = http.App.handle(mut r4)
+                    assert(resp4.status == 200u16)
+                    let b4 = std.text.from_utf8_lossy(resp4.body.as_bytes())
+                    assert(b4.contains("\"device\":\"MacBook\""))
+                    assert(!b4.contains("token_hash"))
+                    assert(!b4.contains(tok.clone()))
+
+                    // 5. Cross-site POST /auth/logout blocked by CSRF with 403
+                    let r5 = post_wire("/auth/logout", "Cookie: __Host-session=${tok}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n", "{}")?
+                    let resp5 = http.App.handle(mut r5)
+                    assert(resp5.status == 403u16)
+
+                    // 6. Valid same-origin POST /auth/logout revokes session + clears cookie
+                    let r6 = post_wire("/auth/logout", "Cookie: __Host-session=${tok}\r\nOrigin: https://app.example.com\r\nSec-Fetch-Site: same-origin\r\n", "{}")?
+                    let resp6 = http.App.handle(mut r6)
+                    assert(resp6.status == 200u16)
+                    let clr = resp6.header("Set-Cookie") ?? ""
+                    assert(clr.contains("Max-Age=0"))
+
+                    // 7. Revoked session now returns 401
+                    let r7 = get_wire("/auth/session", "Cookie: __Host-session=${tok}\r\n")?
+                    let resp7 = http.App.handle(mut r7)
+                    assert(resp7.status == 401u16)
+                }
+            }
+        }
+    }
+}
+
+test "AuthApp rejects simultaneous Cookie + Bearer with 400 AmbiguousCredentials" {
+    let cfg = test_cfg()?
+    provide { auth.core.Entropy.Deterministic(20u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                let raw_tok = auth.session.start("usr_ambig", "iPhone", "", cfg.session_rules.clone())?
+                let tok = raw_tok.expose().to_owned()
+                provide { AuthApp(cfg) } {
+                    let req = get_wire("/auth/session", "Cookie: __Host-session=${tok}\r\nAuthorization: Bearer ${tok}\r\n")?
+                    let resp = http.App.handle(mut req)
+                    assert(resp.status == 400u16)
+                    let body = std.text.from_utf8_lossy(resp.body.as_bytes())
+                    assert(body.contains("ambiguous_credentials"))
+                }
+            }
+        }
+    }
+}
+
+test "AuthApp TOTP enroll, verify elevates fresh_since, and recovery code consumes once" {
+    let cfg = test_cfg()?
+    provide { auth.core.Entropy.Deterministic(30u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                let _ = auth.otp.AccountStore.create_email_account("usr_totp", "totp@example.com", 1_766_980_000)?
+                let raw_tok = auth.session.start("usr_totp", "Desktop", "", cfg.session_rules.clone())?
+                let tok = raw_tok.expose().to_owned()
+                provide { AuthApp(cfg.clone()) } {
+                    // 1. Enroll TOTP
+                    let r1 = post_wire("/auth/totp/enroll", "Authorization: Bearer ${tok}\r\n", "{}")?
+                    let resp1 = http.App.handle(mut r1)
+                    assert(resp1.status == 200u16)
+                    let b1 = std.text.from_utf8_lossy(resp1.body.as_bytes())
+                    let secret_b32 = json_field(b1.clone(), "secret_base32")
+                    assert(!secret_b32.is_empty())
+                    let secret = auth.core.base32_decode(secret_b32)?
+
+                    // Extract first recovery code from JSON array
+                    let rc_idx = b1.find("\"recovery_codes\":[\"") catch { _ => 0u64 }
+                    let rc_start = rc_idx + 19u64
+                    let rc_rest = b1[rc_start..b1.len()].clone()
+                    let rc_end = rc_rest.find("\"") catch { _ => 0u64 }
+                    let first_rc = rc_rest[0..rc_end].clone()
+                    assert(!first_rc.is_empty())
+
+                    // 2. Advance past fresh window (900s) -> session becomes stale
+                    auth.core.TestClock.advance(1000)
+                    let r_stale = get_wire("/auth/session", "Authorization: Bearer ${tok}\r\n")?
+                    let resp_stale = http.App.handle(mut r_stale)
+                    assert(std.text.from_utf8_lossy(resp_stale.body.as_bytes()).contains("\"fresh\":false"))
+
+                    // 3. POST /auth/totp/verify elevates session fresh_since
+                    let now = auth.core.WallClock.now_s()
+                    let totp_code = auth.totp.totp_at(secret.view_of(), now, cfg.totp_config)?
+                    let r2 = post_wire("/auth/totp/verify", "Authorization: Bearer ${tok}\r\n", "{\"code\":\"${totp_code}\"}")?
+                    let resp2 = http.App.handle(mut r2)
+                    assert(resp2.status == 200u16)
+                    assert(std.text.from_utf8_lossy(resp2.body.as_bytes()).contains("\"fresh\":true"))
+
+                    // 4. POST /auth/totp/recover consumes recovery code once
+                    let r3 = post_wire("/auth/totp/recover", "Authorization: Bearer ${tok}\r\n", "{\"code\":\"${first_rc}\"}")?
+                    let resp3 = http.App.handle(mut r3)
+                    assert(resp3.status == 200u16)
+                    // Reusing same recovery code fails 401
+                    let r4 = post_wire("/auth/totp/recover", "Authorization: Bearer ${tok}\r\n", "{\"code\":\"${first_rc}\"}")?
+                    let resp4 = http.App.handle(mut r4)
+                    assert(resp4.status == 401u16)
+                }
+            }
+        }
+    }
+}
+
+test "AuthApp Passkey register + login over HTTP wire requests" {
+    let cfg = test_cfg()?
+    let seed: [u8; 32] = [0x77u8; 32]
+    let pub_x = std.crypto.ed25519_public(seed)
+    let cose = auth.passkey.encode_cose_public_key(.Ed25519 { x: pub_x })
+    provide { auth.core.Entropy.Deterministic(40u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                let raw_tok = auth.session.start("usr_pk", "Mac", "", cfg.session_rules.clone())?
+                let tok = raw_tok.expose().to_owned()
+                provide { AuthApp(cfg) } {
+                    // 1. Register start
+                    let r1 = post_wire("/auth/passkey/register/start", "Authorization: Bearer ${tok}\r\n", "{}")?
+                    let resp1 = http.App.handle(mut r1)
+                    assert(resp1.status == 200u16)
+                    let reg_ch = json_field(std.text.from_utf8_lossy(resp1.body.as_bytes()), "challenge")
+
+                    // 2. Register finish
+                    let cd_reg = "{\"type\":\"webauthn.create\",\"challenge\":\"${reg_ch}\",\"origin\":\"https://app.example.com\"}"
+                    let cred_raw = std.bytes.of_str("cred-http-01")
+                    let ad_reg = build_auth_data("app.example.com", 0x45u8, 1u32, cred_raw.view_of(), cose.view_of())
+                    let cd_b64 = auth.core.b64url_encode(std.bytes.of_str(cd_reg).view_of())
+                    let ad_b64 = auth.core.b64url_encode(ad_reg.view_of())
+                    let r2 = post_wire("/auth/passkey/register/finish", "Authorization: Bearer ${tok}\r\n", "{\"client_data_json_b64\":\"${cd_b64}\",\"authenticator_data_b64\":\"${ad_b64}\"}")?
+                    let resp2 = http.App.handle(mut r2)
+                    assert(resp2.status == 200u16)
+                    let cred_id = json_field(std.text.from_utf8_lossy(resp2.body.as_bytes()), "credential_id")
+                    assert(!cred_id.is_empty())
+
+                    // 3. Login start
+                    let r3 = post_wire("/auth/passkey/login/start", "", "{}")?
+                    let resp3 = http.App.handle(mut r3)
+                    assert(resp3.status == 200u16)
+                    let auth_ch = json_field(std.text.from_utf8_lossy(resp3.body.as_bytes()), "challenge")
+
+                    // 4. Login finish -> issues session cookie
+                    let cd_auth = "{\"type\":\"webauthn.get\",\"challenge\":\"${auth_ch}\",\"origin\":\"https://app.example.com\"}"
+                    let cd_auth_bytes = std.bytes.of_str(cd_auth)
+                    let ad_auth = build_auth_data("app.example.com", 0x05u8, 2u32, [], [])
+                    let cd_hash: [u8; 32] = std.crypto.sha256(cd_auth_bytes.view_of())
+                    let msg: Vec<u8> = Vec.new<u8>()
+                    for b in ad_auth { msg.push(b) }
+                    for b in cd_hash { msg.push(b) }
+                    let sig = std.crypto.ed25519_sign_bytes(seed, msg.view_of())
+                    let r4 = post_wire("/auth/passkey/login/finish", "", "{\"credential_id\":\"${cred_id}\",\"client_data_json_b64\":\"${auth.core.b64url_encode(cd_auth_bytes.view_of())}\",\"authenticator_data_b64\":\"${auth.core.b64url_encode(ad_auth.view_of())}\",\"signature_b64\":\"${auth.core.b64url_encode(sig[..])}\"}")?
+                    let resp4 = http.App.handle(mut r4)
+                    assert(resp4.status == 200u16)
+                    let sc = resp4.header("Set-Cookie") ?? ""
+                    assert(sc.starts_with("__Host-session="))
+                }
+            }
+        }
+    }
+}
+
+test "AuthApp OIDC Apple form_post callback verifies EdDSA ID token and issues session" {
+    let cfg = test_cfg()?
+    let seed: [u8; 32] = [0x99u8; 32]
+    let pub_x = std.crypto.ed25519_public(seed)
+    let x_b64 = auth.core.b64url_encode(pub_x[..])
+    let jwks_json = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"apple-k1\",\"use\":\"sig\",\"x\":\"${x_b64}\"}]}"
+    let jwks = auth.oidc.parse_jwks(std.bytes.of_str(jwks_json).view_of())?
+    provide { auth.core.Entropy.Deterministic(50u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                auth.oidc.JwksCache.put("https://appleid.apple.com", jwks, "public, max-age=300", 60, 86_400)
+                provide { AuthApp(cfg) } {
+                    // 1. Start Apple OIDC
+                    let r1 = get_wire("/auth/oidc/apple/start", "")?
+                    let resp1 = http.App.handle(mut r1)
+                    assert(resp1.status == 200u16)
+                    let b1 = std.text.from_utf8_lossy(resp1.body.as_bytes())
+                    let state = json_field(b1.clone(), "state")
+                    let nonce = json_field(b1, "nonce")
+
+                    // 2. POST /auth/oidc/apple/callback with form_post body + signed ID token
+                    let now = auth.core.WallClock.now_s()
+                    let payload = "{\"iss\":\"https://appleid.apple.com\",\"sub\":\"apple_user_42\",\"aud\":\"com.verx.app\",\"exp\":${now + 600},\"iat\":${now},\"nonce\":\"${nonce}\",\"email\":\"apple@example.com\",\"email_verified\":true}"
+                    let jwt = sign_ed25519_jwt(seed, "apple-k1", payload)
+                    let form = "code=ac_123&state=${state}&id_token=${jwt}"
+                    let flen = std.bytes.of_str(form.clone()).len()
+                    let raw = "POST /auth/oidc/apple/callback HTTP/1.1\r\nHost: app.example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${flen}\r\n\r\n${form}"
+                    let r2 = build_wire_request(raw)?
+                    let resp2 = http.App.handle(mut r2)
+                    assert(resp2.status == 200u16)
+                    let b2 = std.text.from_utf8_lossy(resp2.body.as_bytes())
+                    assert(b2.contains("\"has_id_token\":true"))
+                    assert(b2.contains("\"email\":\"apple@example.com\""))
+                    let sc = resp2.header("Set-Cookie") ?? ""
+                    assert(sc.starts_with("__Host-session="))
+                }
+            }
+        }
+    }
+}
+
+test "AuthApp logout-all revokes all devices, rejects malformed JSON 400 and path traversal 400" {
+    let cfg = test_cfg()?
+    provide { auth.core.Entropy.Deterministic(60u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                let t1 = auth.session.start("usr_multi", "Mac", "", cfg.session_rules.clone())?.expose().to_owned()
+                let t2 = auth.session.start("usr_multi", "iPad", "", cfg.session_rules.clone())?.expose().to_owned()
+                provide { AuthApp(cfg) } {
+                    let r_bad = post_wire("/auth/otp/request", "", "{not valid json")?
+                    assert(http.App.handle(mut r_bad).status == 400u16)
+
+                    let r_trav = get_wire("/auth/../etc/passwd", "")?
+                    assert(http.App.handle(mut r_trav).status == 400u16)
+
+                    let r_404 = get_wire("/auth/does-not-exist", "")?
+                    assert(http.App.handle(mut r_404).status == 404u16)
+
+                    let r_all = post_wire("/auth/logout-all", "Authorization: Bearer ${t1}\r\n", "{}")?
+                    assert(http.App.handle(mut r_all).status == 200u16)
+                    let r_check = get_wire("/auth/session", "Authorization: Bearer ${t2}\r\n")?
+                    assert(http.App.handle(mut r_check).status == 401u16)
+                }
+            }
+        }
+    }
+}

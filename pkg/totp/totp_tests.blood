@@ -86,3 +86,20 @@ test "otpauth URI encoding + enroll + replay protection + single-use recovery co
         }
     }
 }
+
+test "totp_config_validation_and_recovery_normalization" {
+    let bad_digits = false
+    let _ = TotpConfig.validate(TotpConfig { digits: 7u8 }) catch { _ => { bad_digits = true } }
+    assert(bad_digits)
+
+    let bad_step = false
+    let _ = TotpConfig.validate(TotpConfig { step_s: 0 }) catch { _ => { bad_step = true } }
+    assert(bad_step)
+
+    assert(normalize_recovery_code(" abcd-ef12 \t\n") == "ABCDEF12")
+    let h1 = hash_recovery_code("usr_1", "salt1", "abcd-ef12")
+    let h2 = hash_recovery_code("usr_1", "salt1", "ABCDEF12")
+    assert(h1 == h2)
+    let h3 = hash_recovery_code("usr_2", "salt1", "ABCDEF12")
+    assert(h1 != h3)
+}
