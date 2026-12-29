@@ -1,0 +1,15 @@
+/// auth.sqlite: Plain-SQL SQLite persistence layers for verx-auth using Blood's built-in bsqlite.
+Package {
+    name: "auth.sqlite"
+    version: "0.3.0"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "auth.core" }
+        Dep { name: "auth.session" }
+        Dep { name: "auth.otp" }
+        Dep { name: "auth.totp" }
+        Dep { name: "auth.passkey" }
+        Dep { name: "auth.projection" }
+    ]
+}
