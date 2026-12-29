@@ -585,3 +585,89 @@ test "http_api_oauth_provider_endpoints_basic_auth_headers_and_device_flow" {
         }
     }
 }
+
+test "oauth_bearer_middleware_rfc6750" {
+    let seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("bearer-test-seed").view_of())
+    let sk = auth.oauth_server.IdpSigningKey.from_seed("kid-b", seed)?
+    let ocfg = auth.oauth_server.OAuthServerConfig {
+        issuer: "https://auth.studio.dev",
+        key_ring: auth.oauth_server.IdpKeyRing.new(sk),
+    }
+    provide {
+        auth.core.Entropy.Deterministic(4201u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.otp.AccountStore.Memory,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let acct = auth.otp.AccountStore.create_email_account("usr_cli", "cli@studio.dev", 1_700_000_000)?
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                org_id: "org_1",
+                name: "Verx CLI",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                allowed_grants: ["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"],
+                allowed_scopes: ["openid", "email", "offline_access", "orgs:read"],
+                first_party: true,
+            })?
+            let dev = auth.oauth_server.start_device_authorization(cli.client.client_id.clone(), "openid email offline_access orgs:read", "https://auth.studio.dev/device", ocfg.clone())?
+            auth.oauth_server.approve_device_code(dev.user_code, acct.user_id.clone(), acct.email.clone(), 1_700_000_000)?
+            let tok = auth.oauth_server.poll_device_token(cli.client.client_id.clone(), .None, dev.device_code, ocfg)?
+            let rt = tok.refresh_token ?? ""
+            assert(tok.access_token.starts_with("vxat_") && rt.starts_with("vxrt_"))
+
+            // 1. Missing Authorization header -> 401 WWW-Authenticate: Bearer error="invalid_token"
+            let r_missing = get_wire("/api/v1/orgs", "")?
+            match authenticate_oauth_bearer(r_missing, .None) {
+                .Ok(_) => assert(false)
+                .Err(resp) => {
+                    assert(resp.status == 401u16)
+                    let www = resp.header("WWW-Authenticate") ?? ""
+                    assert(www.contains("error=\"invalid_token\""))
+                }
+            }
+
+            // 2. Refresh token (vxrt_) MUST be rejected as Bearer -> 401
+            let r_rt = get_wire("/api/v1/orgs", "Authorization: Bearer ${rt}\r\n")?
+            match authenticate_oauth_bearer(r_rt, .None) {
+                .Ok(_) => assert(false)
+                .Err(resp) => assert(resp.status == 401u16)
+            }
+
+            // 3. Valid vxat_ + matching required_scope -> Ok with user_id, email, scopes
+            let r_ok = get_wire("/api/v1/orgs", "Authorization: Bearer ${tok.access_token}\r\n")?
+            match authenticate_oauth_bearer(r_ok, .Some("orgs:read")) {
+                .Err(_) => assert(false)
+                .Ok(principal) => {
+                    assert(principal.user_id == acct.user_id)
+                    assert(principal.email == "cli@studio.dev")
+                    assert(principal.client_id == cli.client.client_id)
+                    assert(principal.expires_at > 1_700_000_000)
+                }
+            }
+
+            // 4. Valid vxat_ + missing required_scope -> 403 WWW-Authenticate: Bearer error="insufficient_scope", scope="releases:write"
+            let r_scope = get_wire("/api/v1/orgs", "Authorization: Bearer ${tok.access_token}\r\n")?
+            match authenticate_oauth_bearer(r_scope, .Some("releases:write")) {
+                .Ok(_) => assert(false)
+                .Err(resp) => {
+                    assert(resp.status == 403u16)
+                    let www = resp.header("WWW-Authenticate") ?? ""
+                    assert(www.contains("error=\"insufficient_scope\""))
+                    assert(www.contains("scope=\"releases:write\""))
+                }
+            }
+
+            // 5. Revoked vxat_ -> 401
+            auth.oauth_server.revoke_token(cli.client.client_id, .None, tok.access_token.clone())?
+            let r_rev = get_wire("/api/v1/orgs", "Authorization: Bearer ${tok.access_token}\r\n")?
+            match authenticate_oauth_bearer(r_rev, .None) {
+                .Ok(_) => assert(false)
+                .Err(resp) => assert(resp.status == 401u16)
+            }
+        }
+    }
+}

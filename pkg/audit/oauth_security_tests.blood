@@ -553,3 +553,143 @@ test "oauth_audit_9_id_token_ed25519_verified_against_jwks_including_key_rotatio
         }
     }
 }
+
+test "oauth_audit_10_pkce_code_verifier_rfc7636_strict" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(1001u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                org_id: "org_pkce",
+                name: "PKCE CLI",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                allowed_grants: ["authorization_code"],
+                allowed_scopes: ["openid", "email"],
+                first_party: true,
+            })?
+            let valid_verifier = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+            let challenge = auth.core.code_challenge_s256(valid_verifier.clone())?
+            let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:41234/cb",
+                response_type: "code",
+                scope: "openid email",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+            }, "usr_pkce", cfg.clone())?
+            let req = match dec { .Approved(r) => r, .NeedsConsent(r) => r }
+            let grant = auth.oauth_server.approve_authorization(req, "usr_pkce", "pkce@studio.dev", 1_700_000_000, false, cfg.clone())?
+
+            // 1. Too short (42 chars < 43)
+            let short_v = "0123456789abcdefghijklmnopqrstuvwxyzABCDEF"
+            let r_short: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code.clone(),
+                redirect_uri: "http://127.0.0.1:41234/cb",
+                code_verifier: short_v,
+            }, cfg.clone())
+            assert(r_short == .Err(.InvalidGrant { detail: "invalid_code_verifier" }))
+
+            // 2. Too long (129 chars > 128)
+            let long_v = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            let r_long: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code.clone(),
+                redirect_uri: "http://127.0.0.1:41234/cb",
+                code_verifier: long_v,
+            }, cfg.clone())
+            assert(r_long == .Err(.InvalidGrant { detail: "invalid_code_verifier" }))
+
+            // 3. Invalid characters outside RFC 7636 [A-Za-z0-9\-._~]
+            let bad_chars = "0123456789abcdefghijklmnopqrstuvwxyzABC+/=!"
+            let r_bad: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code.clone(),
+                redirect_uri: "http://127.0.0.1:41234/cb",
+                code_verifier: bad_chars,
+            }, cfg.clone())
+            assert(r_bad == .Err(.InvalidGrant { detail: "invalid_code_verifier" }))
+
+            // 4. Valid RFC 7636 verifier still succeeds because malformed attempts did not consume the code
+            let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id,
+                code: grant.code,
+                redirect_uri: "http://127.0.0.1:41234/cb",
+                code_verifier: valid_verifier,
+            }, cfg)?
+            assert(tok.access_token.starts_with("vxat_"))
+        }
+    }
+}
+
+test "oauth_audit_11_memory_store_prune_expired_gc" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(1002u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                org_id: "org_gc",
+                name: "GC CLI",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                allowed_grants: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
+                allowed_scopes: ["openid", "email", "offline_access"],
+                first_party: true,
+            })?
+            let cid = cli.client.client_id.clone()
+            let v1 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+            let c1 = auth.core.code_challenge_s256(v1.clone())?
+
+            let d1 = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cid.clone(),
+                redirect_uri: "http://127.0.0.1:5001/cb",
+                response_type: "code",
+                scope: "openid email offline_access",
+                code_challenge: c1.clone(),
+                code_challenge_method: "S256",
+            }, "usr_gc", cfg.clone())?
+            let r1 = match d1 { .Approved(r) => r, .NeedsConsent(r) => r }
+            let g1 = auth.oauth_server.approve_authorization(r1, "usr_gc", "gc@studio.dev", 1_700_000_000, false, cfg.clone())?
+
+            let dev_old = auth.oauth_server.start_device_authorization(cid.clone(), "openid email", "https://id.example.com/device", cfg.clone())?
+
+            let tok_old = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cid.clone(),
+                code: g1.code,
+                redirect_uri: "http://127.0.0.1:5001/cb",
+                code_verifier: v1.clone(),
+            }, cfg.clone())?
+            let rt_old = tok_old.refresh_token ?? ""
+            assert(!rt_old.is_empty())
+
+            // Advance past auth_code (+60), device_code (+600), access_token (+900); rt_old (+2592000) stays active
+            auth.core.TestClock.advance(1000)
+            let dev_new = auth.oauth_server.start_device_authorization(cid.clone(), "openid", "https://id.example.com/device", cfg.clone())?
+
+            let purged = auth.oauth_server.prune_expired_records()?
+            assert(purged == 3u64)
+
+            let rt_info = auth.oauth_server.introspect_token(rt_old)?
+            assert(rt_info.active)
+            let at_info = auth.oauth_server.introspect_token(tok_old.access_token)?
+            assert(!at_info.active)
+
+            auth.oauth_server.approve_device_code(dev_new.user_code, "usr_gc", "gc@studio.dev", 1_700_001_000)?
+            let old_app: Result<(), auth.oauth_server.OAuthError> = try auth.oauth_server.approve_device_code(dev_old.user_code, "usr_gc", "gc@studio.dev", 1_700_001_000)
+            assert(old_app == .Err(.InvalidGrant { detail: "unknown_user_code" }))
+        }
+    }
+}
