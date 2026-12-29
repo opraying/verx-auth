@@ -4,6 +4,6 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "auth.core", source: .Path { path: "../core" } }
+        Dep { name: "auth.core" }
     ]
 }
