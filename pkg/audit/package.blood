@@ -12,5 +12,6 @@ Package {
         Dep { name: "auth.oidc", source: .Workspace }
         Dep { name: "auth.client", source: .Workspace }
         Dep { name: "auth.projection", source: .Workspace }
+        Dep { name: "auth.oauth_server", source: .Workspace }
     ]
 }

@@ -1,0 +1,1730 @@
+/// auth.oauth_server — Production OAuth 2.1 Authorization Server + OIDC Identity Provider (IdP)
+/// + RFC 8628 Device Authorization Grant (caps: []).
+namespace auth.oauth_server
+
+pub const GRANT_AUTH_CODE: str = "authorization_code"
+pub const GRANT_REFRESH_TOKEN: str = "refresh_token"
+pub const GRANT_DEVICE_CODE: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+pub const DEFAULT_AUTH_CODE_TTL_S: i64 = 120
+pub const DEFAULT_ACCESS_TOKEN_TTL_S: i64 = 900
+pub const DEFAULT_REFRESH_TOKEN_TTL_S: i64 = 2_592_000
+pub const DEFAULT_ID_TOKEN_TTL_S: i64 = 3_600
+pub const DEFAULT_DEVICE_CODE_TTL_S: i64 = 600
+pub const DEFAULT_DEVICE_POLL_INTERVAL_S: i64 = 5
+
+const USER_CODE_ALPHABET: [u8; 32] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+    'J', 'K', 'L', 'M', 'N', 'P', 'Q', 'R',
+    'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+    '2', '3', '4', '5', '6', '7', '8', '9',
+]
+
+// ============================================================================
+// Errors (RFC 6749 / RFC 8628 / RFC 6750 / RFC 7009)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum OAuthError {
+    InvalidRequest { detail: str }
+    InvalidClient
+    InvalidGrant { detail: str }
+    UnauthorizedClient
+    UnsupportedGrantType
+    UnsupportedResponseType
+    InvalidScope
+    AccessDenied
+    AuthorizationPending
+    SlowDown
+    ExpiredToken
+    InvalidToken
+    InsufficientScope
+    ServerError { detail: str }
+}
+
+pub fn OAuthError.error_code(e: OAuthError) -> str {
+    match e {
+        .InvalidRequest { .. } => "invalid_request"
+        .InvalidClient => "invalid_client"
+        .InvalidGrant { .. } => "invalid_grant"
+        .UnauthorizedClient => "unauthorized_client"
+        .UnsupportedGrantType => "unsupported_grant_type"
+        .UnsupportedResponseType => "unsupported_response_type"
+        .InvalidScope => "invalid_scope"
+        .AccessDenied => "access_denied"
+        .AuthorizationPending => "authorization_pending"
+        .SlowDown => "slow_down"
+        .ExpiredToken => "expired_token"
+        .InvalidToken => "invalid_token"
+        .InsufficientScope => "insufficient_scope"
+        .ServerError { .. } => "server_error"
+    }
+}
+
+pub fn OAuthError.http_status(e: OAuthError) -> u16 {
+    match e {
+        .InvalidClient => 401u16
+        .InvalidToken => 401u16
+        .InsufficientScope => 403u16
+        .ServerError { .. } => 500u16
+        _ => 400u16
+    }
+}
+
+// ============================================================================
+// Cryptographic & Encoding Helpers
+// ============================================================================
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+pub fn sha256_hex(s: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = digest[i]
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_nibble(b & 0x0Fu8))
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn random_b64url(n_bytes: u64) -> str needs { auth.core.Entropy } fails { OAuthError } {
+    let raw = auth.core.Entropy.bytes(n_bytes) catch { _ => fail .ServerError { detail: "entropy_failed" } }
+    auth.core.b64url_encode(raw.view_of())
+}
+
+priv fn json_escape(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn q(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+// ============================================================================
+// Ed25519 IdP Signing Key Ring & OIDC ID Token Issuance
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct IdpSigningKey {
+    pub kid: str
+    pub seed: [u8; 32]
+    pub public_key: [u8; 32]
+}
+
+pub fn IdpSigningKey.from_seed(kid: str, seed: [u8; 32]) -> IdpSigningKey fails { OAuthError } {
+    if kid.trim().is_empty() {
+        fail .ServerError { detail: "empty_kid" }
+    }
+    let pk = std.crypto.ed25519_public(seed)
+    IdpSigningKey { kid: kid.clone(), seed, public_key: pk }
+}
+
+@derive(Eq, Show)
+pub struct IdpKeyRing {
+    pub active_kid: str
+    pub keys: Vec<IdpSigningKey>
+}
+
+pub fn IdpKeyRing.new(active: IdpSigningKey) -> IdpKeyRing {
+    let kid = active.kid.clone()
+    IdpKeyRing { active_kid: kid, keys: [active.clone()] }
+}
+
+pub fn IdpKeyRing.with_key(ring: IdpKeyRing, key: IdpSigningKey) -> IdpKeyRing {
+    let out = ring.keys.clone()
+    let replaced = false
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].kid == key.kid {
+            out[i] = key.clone()
+            replaced = true
+        }
+        i = i + 1u64
+    }
+    if !replaced {
+        out.push(key.clone())
+    }
+    IdpKeyRing { active_kid: ring.active_kid.clone(), keys: out }
+}
+
+pub fn IdpKeyRing.rotate(ring: IdpKeyRing, new_active: IdpSigningKey) -> IdpKeyRing {
+    let next_kid = new_active.kid.clone()
+    let updated = IdpKeyRing.with_key(ring, new_active)
+    IdpKeyRing { active_kid: next_kid, keys: updated.keys }
+}
+
+pub fn IdpKeyRing.active_key(ring: IdpKeyRing) -> IdpSigningKey fails { OAuthError } {
+    for k in ring.keys {
+        if k.kid == ring.active_kid {
+            return k.clone()
+        }
+    }
+    fail .ServerError { detail: "active_signing_key_missing" }
+}
+
+/// Render RFC 7517 JWKS JSON document containing all OKP Ed25519 public keys in the ring.
+pub fn jwks_json(ring: IdpKeyRing) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"keys\":[")
+    let i: u64 = 0u64
+    while i < ring.keys.len() {
+        if i > 0u64 { out.push_str(",") }
+        let k = ring.keys[i].clone()
+        let x_b64 = auth.core.b64url_encode(k.public_key[..])
+        out.push_str("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":")
+        out.push_str(q(k.kid))
+        out.push_str(",\"x\":")
+        out.push_str(q(x_b64))
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    out.finish()
+}
+
+/// Sign an OIDC Core ID Token using the active Ed25519 key (EdDSA).
+pub fn sign_id_token(
+    ring: IdpKeyRing,
+    issuer: str,
+    sub: str,
+    aud: str,
+    iat: i64,
+    exp: i64,
+    auth_time: i64,
+    nonce: Option<str>,
+    email: Option<str>,
+    access_token: Option<str>,
+) -> str fails { OAuthError } {
+    let key = IdpKeyRing.active_key(ring)?
+    let header_json = "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":${q(key.kid)}}"
+    let payload = std.text.Builder.new()
+    payload.push_str("{\"iss\":")
+    payload.push_str(q(issuer))
+    payload.push_str(",\"sub\":")
+    payload.push_str(q(sub))
+    payload.push_str(",\"aud\":")
+    payload.push_str(q(aud))
+    payload.push_str(",\"iat\":${iat},\"exp\":${exp},\"auth_time\":${auth_time}")
+    if nonce is .Some(n) && !n.is_empty() {
+        payload.push_str(",\"nonce\":")
+        payload.push_str(q(n))
+    }
+    if email is .Some(em) && !em.is_empty() {
+        payload.push_str(",\"email\":")
+        payload.push_str(q(em))
+        payload.push_str(",\"email_verified\":true")
+    }
+    if access_token is .Some(at) && !at.is_empty() {
+        payload.push_str(",\"at_hash\":")
+        payload.push_str(q(auth.core.compute_at_hash_sha256(at)))
+    }
+    payload.push_str("}")
+    let header_b64 = auth.core.b64url_encode(std.bytes.of_str(header_json).view_of())
+    let payload_b64 = auth.core.b64url_encode(std.bytes.of_str(payload.finish()).view_of())
+    let signing_input = "${header_b64}.${payload_b64}"
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(key.seed, std.bytes.of_str(signing_input).view_of())
+    let sig_b64 = auth.core.b64url_encode(sig[..])
+    "${signing_input}.${sig_b64}"
+}
+
+// ============================================================================
+// Discovery Document (RFC 8414 + OIDC Discovery 1.0)
+// ============================================================================
+
+pub fn discovery_document(issuer: str) -> str {
+    let base = if issuer.ends_with("/") { issuer[0..(issuer.len() - 1u64)].clone() } else { issuer.clone() }
+    "{\"issuer\":${q(base.clone())},\"authorization_endpoint\":${q("${base}/oauth/authorize")},\"token_endpoint\":${q("${base}/oauth/token")},\"device_authorization_endpoint\":${q("${base}/oauth/device/authorize")},\"userinfo_endpoint\":${q("${base}/oauth/userinfo")},\"revocation_endpoint\":${q("${base}/oauth/revoke")},\"introspection_endpoint\":${q("${base}/oauth/introspect")},\"jwks_uri\":${q("${base}/.well-known/jwks.json")},\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\"],\"subject_types_supported\":[\"public\"],\"id_token_signing_alg_values_supported\":[\"EdDSA\"],\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\",\"none\"],\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":[\"openid\",\"email\",\"profile\",\"offline_access\"]}"
+}
+
+// ============================================================================
+// Domain Models
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum OAuthClientKind {
+    Public,
+    Confidential,
+}
+
+@derive(Eq, Show)
+pub struct OAuthClient {
+    pub client_id: str
+    pub org_id: str
+    pub name: str
+    pub kind: OAuthClientKind
+    /// SHA-256 hex digest of client_secret for Confidential clients; empty for Public clients.
+    pub client_secret_hash: str
+    pub redirect_uris: Vec<str>
+    /// RFC 8252 §7.3: allow ephemeral port matching on http://127.0.0.1 and http://[::1].
+    pub allow_loopback_redirect: bool
+    pub allowed_grants: Vec<str>
+    pub allowed_scopes: Vec<str>
+    pub first_party: bool
+    pub disabled: bool
+    pub created_at: i64
+}
+
+@derive(Eq, Show)
+pub struct RegisterClientInput {
+    pub client_id: Option<str> = .None
+    pub org_id: str = ""
+    pub name: str
+    pub kind: OAuthClientKind
+    pub redirect_uris: Vec<str>
+    pub allow_loopback_redirect: bool = false
+    pub allowed_grants: Vec<str> = ["authorization_code", "refresh_token"]
+    pub allowed_scopes: Vec<str> = ["openid", "email", "profile", "offline_access"]
+    pub first_party: bool = false
+}
+
+pub struct RegisteredClient {
+    pub client: OAuthClient
+    /// Returned once upon registration for Confidential clients; None for Public clients.
+    pub client_secret: Option<std.Redacted<str>>
+}
+
+@derive(Eq, Show)
+pub struct OAuthConsentRecord {
+    pub user_id: str
+    pub client_id: str
+    pub scopes: Vec<str>
+    pub granted_at: i64
+}
+
+@derive(Eq, Show)
+pub struct OAuthAuthCodeRecord {
+    pub code_hash: str
+    pub client_id: str
+    pub user_id: str
+    pub email: str
+    pub redirect_uri: str
+    pub family_id: str
+    pub scopes: Vec<str>
+    pub code_challenge: str
+    pub nonce: str
+    pub auth_time: i64
+    pub expires_at: i64
+    pub consumed: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceCodeStatus {
+    Pending,
+    Approved,
+    Denied,
+    Consumed,
+}
+
+@derive(Eq, Show)
+pub struct OAuthDeviceCodeRecord {
+    pub device_code_hash: str
+    pub user_code: str
+    pub client_id: str
+    pub scopes: Vec<str>
+    pub status: DeviceCodeStatus
+    pub user_id: str
+    pub email: str
+    pub auth_time: i64
+    pub interval: i64
+    pub last_poll_at: i64
+    pub expires_at: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum OAuthTokenKind {
+    Access,
+    Refresh,
+}
+
+@derive(Eq, Show)
+pub struct OAuthTokenRecord {
+    pub token_hash: str
+    pub kind: OAuthTokenKind
+    pub family_id: str
+    pub client_id: str
+    pub user_id: str
+    pub email: str
+    pub scopes: Vec<str>
+    pub issued_at: i64
+    pub expires_at: i64
+    pub auth_time: i64
+    pub rotated_at: Option<i64>
+    pub revoked_at: Option<i64>
+}
+
+pub struct OAuthServerConfig {
+    pub issuer: str
+    pub key_ring: IdpKeyRing
+    pub auth_code_ttl_s: i64 = DEFAULT_AUTH_CODE_TTL_S
+    pub access_token_ttl_s: i64 = DEFAULT_ACCESS_TOKEN_TTL_S
+    pub refresh_token_ttl_s: i64 = DEFAULT_REFRESH_TOKEN_TTL_S
+    pub id_token_ttl_s: i64 = DEFAULT_ID_TOKEN_TTL_S
+    pub device_code_ttl_s: i64 = DEFAULT_DEVICE_CODE_TTL_S
+    pub device_poll_interval_s: i64 = DEFAULT_DEVICE_POLL_INTERVAL_S
+    pub require_pkce_confidential: bool = false
+}
+
+// ============================================================================
+// Persistence Service Interface (caps: [])
+// ============================================================================
+
+pub shareable service OAuthStore {
+    // Clients
+    fn put_client(client: OAuthClient) fails { OAuthError }
+    fn get_client(client_id: str) -> Option<OAuthClient> fails { OAuthError }
+    fn list_clients(org_id: Option<str>) -> Vec<OAuthClient> fails { OAuthError }
+    fn delete_client(client_id: str) -> bool fails { OAuthError }
+
+    // Consents
+    fn put_consent(consent: OAuthConsentRecord) fails { OAuthError }
+    fn get_consent(user_id: str, client_id: str) -> Option<OAuthConsentRecord> fails { OAuthError }
+    fn delete_consent(user_id: str, client_id: str) fails { OAuthError }
+
+    // Authorization codes
+    fn put_auth_code(record: OAuthAuthCodeRecord) fails { OAuthError }
+    fn get_auth_code(code_hash: str) -> Option<OAuthAuthCodeRecord> fails { OAuthError }
+    /// Atomically transition consumed false -> true. Returns true iff it was unconsumed.
+    fn consume_auth_code(code_hash: str) -> bool fails { OAuthError }
+
+    // Device codes
+    fn put_device_code(record: OAuthDeviceCodeRecord) fails { OAuthError }
+    fn get_device_code(device_code_hash: str) -> Option<OAuthDeviceCodeRecord> fails { OAuthError }
+    fn get_device_code_by_user_code(user_code: str) -> Option<OAuthDeviceCodeRecord> fails { OAuthError }
+    fn update_device_code(record: OAuthDeviceCodeRecord) fails { OAuthError }
+    /// Atomically transition Approved -> Consumed. Returns true iff transitioned.
+    fn consume_device_code(device_code_hash: str) -> bool fails { OAuthError }
+
+    // Tokens (Access & Refresh)
+    fn put_token(record: OAuthTokenRecord) fails { OAuthError }
+    fn get_token(token_hash: str) -> Option<OAuthTokenRecord> fails { OAuthError }
+    /// Atomically mark a refresh token rotated (rotated_at None -> Some(now)). Returns true iff unrotated.
+    fn mark_token_rotated(token_hash: str, now: i64) -> bool fails { OAuthError }
+    /// Revoke a single token.
+    fn revoke_token(token_hash: str, now: i64) fails { OAuthError }
+    /// Revoke ALL access and refresh tokens belonging to family_id.
+    fn revoke_family(family_id: str, now: i64) fails { OAuthError }
+}
+
+// ============================================================================
+// Pure In-Memory Store Layer (for tests & caps: [] verification)
+// ============================================================================
+
+priv struct MemState {
+    clients: Vec<OAuthClient>
+    consents: Vec<OAuthConsentRecord>
+    auth_codes: Vec<OAuthAuthCodeRecord>
+    device_codes: Vec<OAuthDeviceCodeRecord>
+    tokens: Vec<OAuthTokenRecord>
+}
+
+pub layer OAuthStore.Memory: OAuthStore {
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState {
+        clients: Vec.new<OAuthClient>(),
+        consents: Vec.new<OAuthConsentRecord>(),
+        auth_codes: Vec.new<OAuthAuthCodeRecord>(),
+        device_codes: Vec.new<OAuthDeviceCodeRecord>(),
+        tokens: Vec.new<OAuthTokenRecord>(),
+    })
+
+    fn put_client(client: OAuthClient) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0u64
+            while i < s.clients.len() {
+                if s.clients[i].client_id == client.client_id {
+                    s.clients[i] = client.clone()
+                    return
+                }
+                i = i + 1u64
+            }
+            s.clients.push(client.clone())
+        }
+    }
+
+    fn get_client(client_id: str) -> Option<OAuthClient> fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { s =>
+            for c in s.clients {
+                if c.client_id == client_id { return .Some(c.clone()) }
+            }
+            .None
+        }
+    }
+
+    fn list_clients(org_id: Option<str>) -> Vec<OAuthClient> fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { s =>
+            let out: Vec<OAuthClient> = Vec.new<OAuthClient>()
+            for c in s.clients {
+                match org_id {
+                    .Some(oid) => { if c.org_id == oid { out.push(c.clone()) } }
+                    .None => { out.push(c.clone()) }
+                }
+            }
+            out
+        }
+    }
+
+    fn delete_client(client_id: str) -> bool fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let kept: Vec<OAuthClient> = Vec.new<OAuthClient>()
+            let removed = false
+            for c in s.clients {
+                if c.client_id == client_id {
+                    removed = true
+                } else {
+                    kept.push(c.clone())
+                }
+            }
+            s.clients = kept
+            removed
+        }
+    }
+
+    fn put_consent(consent: OAuthConsentRecord) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0u64
+            while i < s.consents.len() {
+                if s.consents[i].user_id == consent.user_id && s.consents[i].client_id == consent.client_id {
+                    s.consents[i] = consent.clone()
+                    return
+                }
+                i = i + 1u64
+            }
+            s.consents.push(consent.clone())
+        }
+    }
+
+    fn get_consent(user_id: str, client_id: str) -> Option<OAuthConsentRecord> fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { s =>
+            for c in s.consents {
+                if c.user_id == user_id && c.client_id == client_id { return .Some(c.clone()) }
+            }
+            .None
+        }
+    }
+
+    fn delete_consent(user_id: str, client_id: str) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let kept: Vec<OAuthConsentRecord> = Vec.new<OAuthConsentRecord>()
+            for c in s.consents {
+                if !(c.user_id == user_id && c.client_id == client_id) {
+                    kept.push(c.clone())
+                }
+            }
+            s.consents = kept
+        }
+    }
+
+    fn put_auth_code(record: OAuthAuthCodeRecord) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.auth_codes.push(record.clone())
+        }
+    }
+
+    fn get_auth_code(code_hash: str) -> Option<OAuthAuthCodeRecord> fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { s =>
+            for r in s.auth_codes {
+                if auth.core.ct_eq(r.code_hash.clone(), code_hash.clone()) {
+                    return .Some(r.clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn consume_auth_code(code_hash: str) -> bool fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0u64
+            while i < s.auth_codes.len() {
+                if auth.core.ct_eq(s.auth_codes[i].code_hash.clone(), code_hash.clone()) {
+                    if s.auth_codes[i].consumed { return false }
+                    s.auth_codes[i].consumed = true
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+    }
+
+    fn put_device_code(record: OAuthDeviceCodeRecord) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.device_codes.push(record.clone())
+        }
+    }
+
+    fn get_device_code(device_code_hash: str) -> Option<OAuthDeviceCodeRecord> fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { s =>
+            for r in s.device_codes {
+                if auth.core.ct_eq(r.device_code_hash.clone(), device_code_hash.clone()) {
+                    return .Some(r.clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn get_device_code_by_user_code(user_code: str) -> Option<OAuthDeviceCodeRecord> fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { s =>
+            for r in s.device_codes {
+                if auth.core.ct_eq(r.user_code.clone(), user_code.clone()) {
+                    return .Some(r.clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn update_device_code(record: OAuthDeviceCodeRecord) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0u64
+            while i < s.device_codes.len() {
+                if auth.core.ct_eq(s.device_codes[i].device_code_hash.clone(), record.device_code_hash.clone()) {
+                    s.device_codes[i] = record.clone()
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+    }
+
+    fn consume_device_code(device_code_hash: str) -> bool fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0u64
+            while i < s.device_codes.len() {
+                if auth.core.ct_eq(s.device_codes[i].device_code_hash.clone(), device_code_hash.clone()) {
+                    if s.device_codes[i].status != .Approved { return false }
+                    s.device_codes[i].status = .Consumed
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+    }
+
+    fn put_token(record: OAuthTokenRecord) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.tokens.push(record.clone())
+        }
+    }
+
+    fn get_token(token_hash: str) -> Option<OAuthTokenRecord> fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { s =>
+            for r in s.tokens {
+                if auth.core.ct_eq(r.token_hash.clone(), token_hash.clone()) {
+                    return .Some(r.clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn mark_token_rotated(token_hash: str, now: i64) -> bool fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0u64
+            while i < s.tokens.len() {
+                if auth.core.ct_eq(s.tokens[i].token_hash.clone(), token_hash.clone()) {
+                    if s.tokens[i].rotated_at is .Some(_) { return false }
+                    s.tokens[i].rotated_at = .Some(now)
+                    return true
+                }
+                i = i + 1u64
+            }
+            false
+        }
+    }
+
+    fn revoke_token(token_hash: str, now: i64) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0u64
+            while i < s.tokens.len() {
+                if auth.core.ct_eq(s.tokens[i].token_hash.clone(), token_hash.clone()) {
+                    if s.tokens[i].revoked_at is .None {
+                        s.tokens[i].revoked_at = .Some(now)
+                    }
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+    }
+
+    fn revoke_family(family_id: str, now: i64) fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i: u64 = 0u64
+            while i < s.tokens.len() {
+                if s.tokens[i].family_id == family_id && s.tokens[i].revoked_at is .None {
+                    s.tokens[i].revoked_at = .Some(now)
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Redirect URI Validation (RFC 6749 §3.1.2 + RFC 8252 §7.3 Loopback)
+// ============================================================================
+
+priv struct LoopbackParts {
+    host: str
+    path_and_query: str
+}
+
+/// Parse an RFC 8252 §7.3 loopback redirect URI:
+/// http://127.0.0.1[:port][/path[?query]] or http://[::1][:port][/path[?query]]
+/// Rejects fragments (#), userinfo (@), host suffixes (127.0.0.1.evil.com), and invalid ports.
+priv fn parse_loopback_uri(uri: str) -> Option<LoopbackParts> {
+    if !uri.starts_with("http://") { return .None }
+    if uri.contains("#") || uri.contains("@") || uri.contains("\\") { return .None }
+    let rest = uri[7..uri.len()].clone()
+    let host = if rest.starts_with("127.0.0.1") {
+        "127.0.0.1"
+    } else if rest.starts_with("[::1]") {
+        "[::1]"
+    } else {
+        return .None
+    }
+    let after_host = rest[host.len()..rest.len()].clone()
+    if after_host.is_empty() {
+        return .Some(LoopbackParts { host, path_and_query: "" })
+    }
+    let first = std.bytes.of_str(after_host)[0]
+    if first == '/' {
+        return .Some(LoopbackParts { host, path_and_query: after_host })
+    }
+    if first != ':' {
+        return .None
+    }
+    let after_colon = after_host[1..after_host.len()].clone()
+    let bytes = std.bytes.of_str(after_colon)
+    let slash_idx: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == '/' {
+            slash_idx = i
+            break
+        }
+        if bytes[i] < '0' || bytes[i] > '9' {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if slash_idx == 0u64 { return .None }
+    let port_str = after_colon[0..slash_idx].clone()
+    let port = std.num.parse_u16(port_str.clone()) ?? 0u16
+    if port == 0u16 || port_str != "${port}" {
+        return .None
+    }
+    let path_and_query = if slash_idx < after_colon.len() {
+        after_colon[slash_idx..after_colon.len()].clone()
+    } else {
+        ""
+    }
+    .Some(LoopbackParts { host, path_and_query })
+}
+
+/// Strictly validate a redirect_uri against a registered OAuthClient.
+pub fn validate_redirect_uri(client: OAuthClient, uri: str) -> bool {
+    if uri.is_empty() || uri.contains("#") || uri.contains(" ") || uri.contains("\n") || uri.contains("\r") {
+        return false
+    }
+    for reg in client.redirect_uris {
+        if reg == uri {
+            return true
+        }
+    }
+    if client.allow_loopback_redirect {
+        match parse_loopback_uri(uri) {
+            .Some(req_lb) => {
+                for reg in client.redirect_uris {
+                    match parse_loopback_uri(reg) {
+                        .Some(reg_lb) => {
+                            if req_lb.host == reg_lb.host && req_lb.path_and_query == reg_lb.path_and_query {
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn is_valid_registered_redirect_uri(uri: str) -> bool {
+    if uri.is_empty() || uri.contains("#") || uri.contains(" ") || uri.contains("\n") || uri.contains("\r") {
+        return false
+    }
+    if uri.starts_with("https://") {
+        return uri.len() > 8u64 && !uri.contains("@")
+    }
+    if uri.starts_with("http://") {
+        return parse_loopback_uri(uri) is .Some(_)
+    }
+    false
+}
+
+// ============================================================================
+// Scope & List Helpers
+// ============================================================================
+
+pub fn parse_scopes(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for part in raw.split(" ") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() && !contains_str(out.clone(), trimmed) {
+            out.push(trimmed.clone())
+        }
+    }
+    out
+}
+
+pub fn join_scopes(scopes: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < scopes.len() {
+        if i > 0u64 { out.push_str(" ") }
+        out.push_str(scopes[i].clone())
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+pub fn contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn scopes_subset(requested: Vec<str>, allowed: Vec<str>) -> bool {
+    for s in requested {
+        if !contains_str(allowed.clone(), s) { return false }
+    }
+    true
+}
+
+priv fn merge_scopes(existing: Vec<str>, added: Vec<str>) -> Vec<str> {
+    let out = existing.clone()
+    for s in added {
+        if !contains_str(out.clone(), s.clone()) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Client Management & Authentication
+// ============================================================================
+
+pub fn register_client(input: RegisterClientInput) -> RegisteredClient needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    if input.name.trim().is_empty() {
+        fail .InvalidRequest { detail: "client_name_required" }
+    }
+    if input.allowed_grants.is_empty() {
+        fail .InvalidRequest { detail: "allowed_grants_required" }
+    }
+    if input.allowed_scopes.is_empty() {
+        fail .InvalidRequest { detail: "allowed_scopes_required" }
+    }
+    for uri in input.redirect_uris {
+        if !is_valid_registered_redirect_uri(uri.clone()) {
+            fail .InvalidRequest { detail: "invalid_redirect_uri" }
+        }
+    }
+    if contains_str(input.allowed_grants.clone(), GRANT_AUTH_CODE) && input.redirect_uris.is_empty() {
+        fail .InvalidRequest { detail: "redirect_uri_required_for_auth_code" }
+    }
+
+    let cid = match input.client_id {
+        .Some(id) => {
+            if id.trim().is_empty() || id.contains(" ") {
+                fail .InvalidRequest { detail: "invalid_client_id" }
+            }
+            id.clone()
+        }
+        .None => "vxc_${random_b64url(18u64)?}"
+    }
+    if OAuthStore.get_client(cid.clone())? is .Some(_) {
+        fail .InvalidRequest { detail: "client_id_exists" }
+    }
+
+    let (secret_hash, secret_opt): (str, Option<std.Redacted<str>>) = match input.kind {
+        .Public => ("", .None)
+        .Confidential => {
+            let raw = "vxcs_${random_b64url(32u64)?}"
+            (sha256_hex(raw.clone()), .Some(std.Redacted.new<str>(raw)))
+        }
+    }
+
+    let client = OAuthClient {
+        client_id: cid,
+        org_id: input.org_id.clone(),
+        name: input.name.trim().clone(),
+        kind: input.kind,
+        client_secret_hash: secret_hash,
+        redirect_uris: input.redirect_uris.clone(),
+        allow_loopback_redirect: input.allow_loopback_redirect,
+        allowed_grants: input.allowed_grants.clone(),
+        allowed_scopes: input.allowed_scopes.clone(),
+        first_party: input.first_party,
+        disabled: false,
+        created_at: auth.core.WallClock.now_s(),
+    }
+    OAuthStore.put_client(client.clone())?
+    RegisteredClient { client, client_secret: secret_opt }
+}
+
+pub fn rotate_client_secret(client_id: str) -> std.Redacted<str> needs {
+    OAuthStore,
+    auth.core.Entropy,
+} fails { OAuthError } {
+    let client = OAuthStore.get_client(client_id)? ?? fail .InvalidClient
+    if client.disabled || client.kind != .Confidential {
+        fail .InvalidClient
+    }
+    let raw = "vxcs_${random_b64url(32u64)?}"
+    let updated = OAuthClient {
+        client_id: client.client_id,
+        org_id: client.org_id,
+        name: client.name,
+        kind: client.kind,
+        client_secret_hash: sha256_hex(raw.clone()),
+        redirect_uris: client.redirect_uris,
+        allow_loopback_redirect: client.allow_loopback_redirect,
+        allowed_grants: client.allowed_grants,
+        allowed_scopes: client.allowed_scopes,
+        first_party: client.first_party,
+        disabled: client.disabled,
+        created_at: client.created_at,
+    }
+    OAuthStore.put_client(updated)?
+    std.Redacted.new<str>(raw)
+}
+
+pub fn authenticate_client(client_id: str, client_secret: Option<str>) -> OAuthClient needs {
+    OAuthStore,
+} fails { OAuthError } {
+    if client_id.is_empty() { fail .InvalidClient }
+    let client = OAuthStore.get_client(client_id)? ?? fail .InvalidClient
+    if client.disabled { fail .InvalidClient }
+    match client.kind {
+        .Public => {
+            if !client.client_secret_hash.is_empty() { fail .InvalidClient }
+            client
+        }
+        .Confidential => {
+            let sec = client_secret ?? fail .InvalidClient
+            if sec.is_empty() || client.client_secret_hash.is_empty() { fail .InvalidClient }
+            let computed = sha256_hex(sec)
+            if !auth.core.ct_eq(computed, client.client_secret_hash.clone()) {
+                fail .InvalidClient
+            }
+            client
+        }
+    }
+}
+
+// ============================================================================
+// Authorization Code + Mandatory PKCE S256 (OAuth 2.1)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct AuthorizeRequest {
+    pub client_id: str
+    pub redirect_uri: str
+    pub response_type: str
+    pub scope: str
+    pub state: str = ""
+    pub nonce: str = ""
+    pub code_challenge: str = ""
+    pub code_challenge_method: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ValidatedAuthRequest {
+    pub client_id: str
+    pub client_name: str
+    pub redirect_uri: str
+    pub scopes: Vec<str>
+    pub state: str
+    pub nonce: str
+    pub code_challenge: str
+}
+
+@derive(Eq, Show)
+pub enum AuthorizeDecision {
+    NeedsConsent(ValidatedAuthRequest),
+    Approved(ValidatedAuthRequest),
+}
+
+@derive(Eq, Show)
+pub struct AuthorizationCodeGrant {
+    pub code: str
+    pub redirect_uri: str
+    pub state: str
+    pub expires_in: i64
+}
+
+priv fn is_valid_s256_challenge(ch: str) -> bool {
+    let raw = std.bytes.of_str(ch)
+    if raw.len() != 43u64 { return false }
+    raw.all({ c =>
+        (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') ||
+        c == '-' || c == '_'
+    })
+}
+
+/// Validate an OAuth 2.1 authorization request and check existing user consent.
+/// Security invariant: client_id & redirect_uri are ALWAYS validated before any redirect.
+pub fn start_authorization(
+    req: AuthorizeRequest,
+    user_id: str,
+    cfg: OAuthServerConfig,
+) -> AuthorizeDecision needs { OAuthStore } fails { OAuthError } {
+    if user_id.is_empty() { fail .InvalidRequest { detail: "user_required" } }
+    let client = OAuthStore.get_client(req.client_id.clone())? ?? fail .InvalidClient
+    if client.disabled { fail .InvalidClient }
+
+    if !validate_redirect_uri(client.clone(), req.redirect_uri.clone()) {
+        fail .InvalidRequest { detail: "invalid_redirect_uri" }
+    }
+    if !contains_str(client.allowed_grants.clone(), GRANT_AUTH_CODE) {
+        fail .UnauthorizedClient
+    }
+    if req.response_type != "code" {
+        fail .UnsupportedResponseType
+    }
+
+    let scopes = parse_scopes(req.scope)
+    if scopes.is_empty() || !scopes_subset(scopes.clone(), client.allowed_scopes.clone()) {
+        fail .InvalidScope
+    }
+
+    let require_pkce = client.kind == .Public || cfg.require_pkce_confidential
+    if !req.code_challenge_method.is_empty() && req.code_challenge_method != "S256" {
+        fail .InvalidRequest { detail: "pkce_s256_required" }
+    }
+    if require_pkce {
+        if req.code_challenge.is_empty() || req.code_challenge_method != "S256" {
+            fail .InvalidRequest { detail: "pkce_required" }
+        }
+        if !is_valid_s256_challenge(req.code_challenge.clone()) {
+            fail .InvalidRequest { detail: "invalid_code_challenge" }
+        }
+    } else if !req.code_challenge.is_empty() {
+        if req.code_challenge_method != "S256" || !is_valid_s256_challenge(req.code_challenge.clone()) {
+            fail .InvalidRequest { detail: "invalid_code_challenge" }
+        }
+    }
+
+    let validated = ValidatedAuthRequest {
+        client_id: client.client_id.clone(),
+        client_name: client.name.clone(),
+        redirect_uri: req.redirect_uri.clone(),
+        scopes: scopes.clone(),
+        state: req.state.clone(),
+        nonce: req.nonce.clone(),
+        code_challenge: req.code_challenge.clone(),
+    }
+
+    if client.first_party {
+        return .Approved(validated)
+    }
+    match OAuthStore.get_consent(user_id, client.client_id)? {
+        .Some(c) => {
+            if scopes_subset(scopes, c.scopes) {
+                .Approved(validated)
+            } else {
+                .NeedsConsent(validated)
+            }
+        }
+        .None => .NeedsConsent(validated)
+    }
+}
+
+/// Approve a validated authorization request, optionally persisting consent, and issue a single-use code.
+pub fn approve_authorization(
+    req: ValidatedAuthRequest,
+    user_id: str,
+    email: str,
+    auth_time: i64,
+    save_consent: bool,
+    cfg: OAuthServerConfig,
+) -> AuthorizationCodeGrant needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    let now = auth.core.WallClock.now_s()
+    if save_consent {
+        let merged = match OAuthStore.get_consent(user_id.clone(), req.client_id.clone())? {
+            .Some(existing) => merge_scopes(existing.scopes, req.scopes.clone())
+            .None => req.scopes.clone()
+        }
+        OAuthStore.put_consent(OAuthConsentRecord {
+            user_id: user_id.clone(),
+            client_id: req.client_id.clone(),
+            scopes: merged,
+            granted_at: now,
+        })?
+    }
+
+    let raw_code = "vxac_${random_b64url(32u64)?}"
+    let family_id = "fam_${random_b64url(16u64)?}"
+    OAuthStore.put_auth_code(OAuthAuthCodeRecord {
+        code_hash: sha256_hex(raw_code.clone()),
+        client_id: req.client_id.clone(),
+        user_id: user_id.clone(),
+        email: email.clone(),
+        redirect_uri: req.redirect_uri.clone(),
+        family_id,
+        scopes: req.scopes.clone(),
+        code_challenge: req.code_challenge.clone(),
+        nonce: req.nonce.clone(),
+        auth_time,
+        expires_at: now + cfg.auth_code_ttl_s,
+        consumed: false,
+    })?
+
+    AuthorizationCodeGrant {
+        code: raw_code,
+        redirect_uri: req.redirect_uri.clone(),
+        state: req.state.clone(),
+        expires_in: cfg.auth_code_ttl_s,
+    }
+}
+
+// ============================================================================
+// Token Issuance, Code Exchange, Refresh Rotation & Reuse Detection
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct TokenResponse {
+    pub access_token: str
+    pub token_type: str
+    pub expires_in: i64
+    pub scope: str
+    pub refresh_token: Option<str>
+    pub id_token: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct TokenCodeExchangeInput {
+    pub client_id: str
+    pub client_secret: Option<str> = .None
+    pub code: str
+    pub redirect_uri: str
+    pub code_verifier: str = ""
+}
+
+priv fn issue_token_bundle(
+    client: OAuthClient,
+    user_id: str,
+    email: str,
+    family_id: str,
+    scopes: Vec<str>,
+    nonce: str,
+    auth_time: i64,
+    cfg: OAuthServerConfig,
+) -> TokenResponse needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    let now = auth.core.WallClock.now_s()
+
+    let raw_access = "vxat_${random_b64url(32u64)?}"
+    OAuthStore.put_token(OAuthTokenRecord {
+        token_hash: sha256_hex(raw_access.clone()),
+        kind: .Access,
+        family_id: family_id.clone(),
+        client_id: client.client_id.clone(),
+        user_id: user_id.clone(),
+        email: email.clone(),
+        scopes: scopes.clone(),
+        issued_at: now,
+        expires_at: now + cfg.access_token_ttl_s,
+        auth_time,
+        rotated_at: .None,
+        revoked_at: .None,
+    })?
+
+    let refresh_opt: Option<str> = if contains_str(client.allowed_grants.clone(), GRANT_REFRESH_TOKEN) && contains_str(scopes.clone(), "offline_access") {
+        let raw_refresh = "vxrt_${random_b64url(32u64)?}"
+        OAuthStore.put_token(OAuthTokenRecord {
+            token_hash: sha256_hex(raw_refresh.clone()),
+            kind: .Refresh,
+            family_id: family_id.clone(),
+            client_id: client.client_id.clone(),
+            user_id: user_id.clone(),
+            email: email.clone(),
+            scopes: scopes.clone(),
+            issued_at: now,
+            expires_at: now + cfg.refresh_token_ttl_s,
+            auth_time,
+            rotated_at: .None,
+            revoked_at: .None,
+        })?
+        .Some(raw_refresh)
+    } else {
+        .None
+    }
+
+    let id_token_opt: Option<str> = if contains_str(scopes.clone(), "openid") {
+        let email_claim: Option<str> = if contains_str(scopes.clone(), "email") && !email.is_empty() {
+            .Some(email.clone())
+        } else {
+            .None
+        }
+        let nonce_opt: Option<str> = if nonce.is_empty() { .None } else { .Some(nonce.clone()) }
+        let jwt = sign_id_token(
+            cfg.key_ring.clone(),
+            cfg.issuer.clone(),
+            user_id.clone(),
+            client.client_id.clone(),
+            now,
+            now + cfg.id_token_ttl_s,
+            auth_time,
+            nonce_opt,
+            email_claim,
+            .Some(raw_access.clone()),
+        )?
+        .Some(jwt)
+    } else {
+        .None
+    }
+
+    TokenResponse {
+        access_token: raw_access,
+        token_type: "Bearer",
+        expires_in: cfg.access_token_ttl_s,
+        scope: join_scopes(scopes),
+        refresh_token: refresh_opt,
+        id_token: id_token_opt,
+    }
+}
+
+/// Exchange an authorization code for tokens (RFC 6749 §4.1.3 + RFC 7636 PKCE + replay family revocation).
+pub fn exchange_authorization_code(
+    input: TokenCodeExchangeInput,
+    cfg: OAuthServerConfig,
+) -> TokenResponse needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    let client = authenticate_client(input.client_id, input.client_secret)?
+    if !contains_str(client.allowed_grants.clone(), GRANT_AUTH_CODE) {
+        fail .UnauthorizedClient
+    }
+    if input.code.is_empty() {
+        fail .InvalidGrant { detail: "missing_code" }
+    }
+    let code_hash = sha256_hex(input.code)
+    let rec = OAuthStore.get_auth_code(code_hash.clone())? ?? fail .InvalidGrant { detail: "unknown_code" }
+    let now = auth.core.WallClock.now_s()
+
+    if rec.consumed {
+        OAuthStore.revoke_family(rec.family_id, now)?
+        fail .InvalidGrant { detail: "code_replayed" }
+    }
+    if rec.client_id != client.client_id {
+        fail .InvalidGrant { detail: "client_mismatch" }
+    }
+    if rec.redirect_uri != input.redirect_uri {
+        fail .InvalidGrant { detail: "redirect_uri_mismatch" }
+    }
+    if now > rec.expires_at {
+        fail .InvalidGrant { detail: "code_expired" }
+    }
+    if !rec.code_challenge.is_empty() {
+        if !auth.core.verify_code_verifier_s256(input.code_verifier, rec.code_challenge) {
+            fail .InvalidGrant { detail: "pkce_mismatch" }
+        }
+    }
+
+    let won = OAuthStore.consume_auth_code(code_hash)?
+    if !won {
+        OAuthStore.revoke_family(rec.family_id, now)?
+        fail .InvalidGrant { detail: "code_replayed" }
+    }
+
+    issue_token_bundle(
+        client,
+        rec.user_id.clone(),
+        rec.email.clone(),
+        rec.family_id,
+        rec.scopes,
+        rec.nonce,
+        rec.auth_time,
+        cfg,
+    )?
+}
+
+/// Rotate a refresh token and issue a fresh access + refresh token pair.
+/// Security invariant (OAuth 2.1): presenting an already-rotated refresh token immediately
+/// revokes the ENTIRE token family!
+pub fn refresh_access_token(
+    client_id: str,
+    client_secret: Option<str>,
+    refresh_token: str,
+    requested_scope: Option<str>,
+    cfg: OAuthServerConfig,
+) -> TokenResponse needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    let client = authenticate_client(client_id, client_secret)?
+    if !contains_str(client.allowed_grants.clone(), GRANT_REFRESH_TOKEN) {
+        fail .UnauthorizedClient
+    }
+    if refresh_token.is_empty() {
+        fail .InvalidGrant { detail: "missing_refresh_token" }
+    }
+    let tok_hash = sha256_hex(refresh_token)
+    let rec = OAuthStore.get_token(tok_hash.clone())? ?? fail .InvalidGrant { detail: "unknown_refresh_token" }
+    let now = auth.core.WallClock.now_s()
+
+    if rec.kind != .Refresh {
+        fail .InvalidGrant { detail: "not_a_refresh_token" }
+    }
+    if rec.client_id != client.client_id {
+        fail .InvalidGrant { detail: "client_mismatch" }
+    }
+
+    if rec.rotated_at is .Some(_) {
+        OAuthStore.revoke_family(rec.family_id, now)?
+        fail .InvalidGrant { detail: "refresh_token_reused" }
+    }
+    if rec.revoked_at is .Some(_) {
+        fail .InvalidGrant { detail: "refresh_token_revoked" }
+    }
+    if now > rec.expires_at {
+        fail .InvalidGrant { detail: "refresh_token_expired" }
+    }
+
+    let effective_scopes = match requested_scope {
+        .Some(raw) => {
+            if raw.trim().is_empty() {
+                rec.scopes.clone()
+            } else {
+                let req_sc = parse_scopes(raw)
+                if req_sc.is_empty() || !scopes_subset(req_sc.clone(), rec.scopes.clone()) {
+                    fail .InvalidScope
+                }
+                req_sc
+            }
+        }
+        .None => rec.scopes.clone()
+    }
+
+    let won = OAuthStore.mark_token_rotated(tok_hash, now)?
+    if !won {
+        OAuthStore.revoke_family(rec.family_id, now)?
+        fail .InvalidGrant { detail: "refresh_token_reused" }
+    }
+
+    issue_token_bundle(
+        client,
+        rec.user_id.clone(),
+        rec.email.clone(),
+        rec.family_id,
+        effective_scopes,
+        "",
+        rec.auth_time,
+        cfg,
+    )?
+}
+
+// ============================================================================
+// Device Authorization Grant (RFC 8628 — Headless CLI Auth)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct DeviceAuthorizationResponse {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub verification_uri_complete: str
+    pub expires_in: i64
+    pub interval: i64
+}
+
+priv fn generate_user_code() -> str needs { auth.core.Entropy } fails { OAuthError } {
+    let raw = auth.core.Entropy.bytes(8u64) catch { _ => fail .ServerError { detail: "entropy_failed" } }
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if i == 4u64 { out.push_byte('-') }
+        let idx = (raw[i] & 0x1Fu8).to_u64()
+        out.push_byte(USER_CODE_ALPHABET[idx])
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+/// Normalize a user-typed device code (case-insensitive, ignores spaces & hyphens) into XXXX-XXXX.
+pub fn normalize_user_code(raw: str) -> str fails { OAuthError } {
+    let bytes = std.bytes.of_str(raw)
+    let cleaned: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '-' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i = i + 1u64
+            continue
+        }
+        let up = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        let valid = false
+        let j: u64 = 0u64
+        while j < 32u64 {
+            if USER_CODE_ALPHABET[j] == up {
+                valid = true
+                break
+            }
+            j = j + 1u64
+        }
+        if !valid {
+            fail .InvalidRequest { detail: "invalid_user_code" }
+        }
+        cleaned.push(up)
+        i = i + 1u64
+    }
+    if cleaned.len() != 8u64 {
+        fail .InvalidRequest { detail: "invalid_user_code" }
+    }
+    let out = std.text.Builder.new()
+    let k: u64 = 0u64
+    while k < 8u64 {
+        if k == 4u64 { out.push_byte('-') }
+        out.push_byte(cleaned[k])
+        k = k + 1u64
+    }
+    out.finish()
+}
+
+pub fn start_device_authorization(
+    client_id: str,
+    scope: str,
+    verification_uri: str,
+    cfg: OAuthServerConfig,
+) -> DeviceAuthorizationResponse needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    let client = OAuthStore.get_client(client_id)? ?? fail .InvalidClient
+    if client.disabled { fail .InvalidClient }
+    if !contains_str(client.allowed_grants.clone(), GRANT_DEVICE_CODE) {
+        fail .UnauthorizedClient
+    }
+    let scopes = parse_scopes(scope)
+    if scopes.is_empty() || !scopes_subset(scopes.clone(), client.allowed_scopes.clone()) {
+        fail .InvalidScope
+    }
+    let now = auth.core.WallClock.now_s()
+    let raw_device_code = "vxdc_${random_b64url(32u64)?}"
+    let user_code = generate_user_code()?
+
+    OAuthStore.put_device_code(OAuthDeviceCodeRecord {
+        device_code_hash: sha256_hex(raw_device_code.clone()),
+        user_code: user_code.clone(),
+        client_id: client.client_id,
+        scopes,
+        status: .Pending,
+        user_id: "",
+        email: "",
+        auth_time: 0,
+        interval: cfg.device_poll_interval_s,
+        last_poll_at: 0,
+        expires_at: now + cfg.device_code_ttl_s,
+    })?
+
+    DeviceAuthorizationResponse {
+        device_code: raw_device_code,
+        user_code: user_code.clone(),
+        verification_uri: verification_uri.clone(),
+        verification_uri_complete: "${verification_uri}?user_code=${user_code}",
+        expires_in: cfg.device_code_ttl_s,
+        interval: cfg.device_poll_interval_s,
+    }
+}
+
+pub fn approve_device_code(
+    user_code: str,
+    user_id: str,
+    email: str,
+    auth_time: i64,
+) needs {
+    OAuthStore,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    if user_id.is_empty() { fail .InvalidRequest { detail: "user_required" } }
+    let norm = normalize_user_code(user_code)?
+    let rec = OAuthStore.get_device_code_by_user_code(norm)? ?? fail .InvalidGrant { detail: "unknown_user_code" }
+    let now = auth.core.WallClock.now_s()
+    if now > rec.expires_at { fail .ExpiredToken }
+    if rec.status != .Pending { fail .InvalidGrant { detail: "device_code_not_pending" } }
+
+    OAuthStore.update_device_code(OAuthDeviceCodeRecord {
+        device_code_hash: rec.device_code_hash,
+        user_code: rec.user_code,
+        client_id: rec.client_id,
+        scopes: rec.scopes,
+        status: .Approved,
+        user_id: user_id.clone(),
+        email: email.clone(),
+        auth_time,
+        interval: rec.interval,
+        last_poll_at: rec.last_poll_at,
+        expires_at: rec.expires_at,
+    })?
+}
+
+pub fn deny_device_code(
+    user_code: str,
+    user_id: str,
+) needs {
+    OAuthStore,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    if user_id.is_empty() { fail .InvalidRequest { detail: "user_required" } }
+    let norm = normalize_user_code(user_code)?
+    let rec = OAuthStore.get_device_code_by_user_code(norm)? ?? fail .InvalidGrant { detail: "unknown_user_code" }
+    let now = auth.core.WallClock.now_s()
+    if now > rec.expires_at { fail .ExpiredToken }
+    if rec.status != .Pending { fail .InvalidGrant { detail: "device_code_not_pending" } }
+
+    OAuthStore.update_device_code(OAuthDeviceCodeRecord {
+        device_code_hash: rec.device_code_hash,
+        user_code: rec.user_code,
+        client_id: rec.client_id,
+        scopes: rec.scopes,
+        status: .Denied,
+        user_id: user_id.clone(),
+        email: "",
+        auth_time: 0,
+        interval: rec.interval,
+        last_poll_at: rec.last_poll_at,
+        expires_at: rec.expires_at,
+    })?
+}
+
+pub fn poll_device_token(
+    client_id: str,
+    client_secret: Option<str>,
+    device_code: str,
+    cfg: OAuthServerConfig,
+) -> TokenResponse needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    let client = authenticate_client(client_id, client_secret)?
+    if !contains_str(client.allowed_grants.clone(), GRANT_DEVICE_CODE) {
+        fail .UnauthorizedClient
+    }
+    if device_code.is_empty() {
+        fail .InvalidGrant { detail: "missing_device_code" }
+    }
+    let dc_hash = sha256_hex(device_code)
+    let rec = OAuthStore.get_device_code(dc_hash.clone())? ?? fail .InvalidGrant { detail: "unknown_device_code" }
+    if rec.client_id != client.client_id {
+        fail .InvalidGrant { detail: "client_mismatch" }
+    }
+    let now = auth.core.WallClock.now_s()
+    if now > rec.expires_at {
+        fail .ExpiredToken
+    }
+    if rec.status == .Consumed {
+        fail .InvalidGrant { detail: "device_code_consumed" }
+    }
+    if rec.status == .Denied {
+        fail .AccessDenied
+    }
+
+    if rec.last_poll_at > 0 && (now - rec.last_poll_at) < rec.interval {
+        OAuthStore.update_device_code(OAuthDeviceCodeRecord {
+            device_code_hash: rec.device_code_hash,
+            user_code: rec.user_code,
+            client_id: rec.client_id,
+            scopes: rec.scopes,
+            status: rec.status,
+            user_id: rec.user_id,
+            email: rec.email,
+            auth_time: rec.auth_time,
+            interval: rec.interval + 5,
+            last_poll_at: now,
+            expires_at: rec.expires_at,
+        })?
+        fail .SlowDown
+    }
+
+    OAuthStore.update_device_code(OAuthDeviceCodeRecord {
+        device_code_hash: rec.device_code_hash.clone(),
+        user_code: rec.user_code.clone(),
+        client_id: rec.client_id.clone(),
+        scopes: rec.scopes.clone(),
+        status: rec.status,
+        user_id: rec.user_id.clone(),
+        email: rec.email.clone(),
+        auth_time: rec.auth_time,
+        interval: rec.interval,
+        last_poll_at: now,
+        expires_at: rec.expires_at,
+    })?
+
+    if rec.status == .Pending {
+        fail .AuthorizationPending
+    }
+
+    let won = OAuthStore.consume_device_code(dc_hash)?
+    if !won {
+        fail .InvalidGrant { detail: "device_code_consumed" }
+    }
+    let family_id = "fam_${random_b64url(16u64)?}"
+    issue_token_bundle(
+        client,
+        rec.user_id.clone(),
+        rec.email.clone(),
+        family_id,
+        rec.scopes,
+        "",
+        rec.auth_time,
+        cfg,
+    )?
+}
+
+// ============================================================================
+// Revocation (RFC 7009), Introspection (RFC 7662), UserInfo (OIDC Core §5.3)
+// ============================================================================
+
+pub fn revoke_token(
+    client_id: str,
+    client_secret: Option<str>,
+    token: str,
+) needs {
+    OAuthStore,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    let client = authenticate_client(client_id, client_secret)?
+    if token.is_empty() { return }
+    let tok_hash = sha256_hex(token)
+    let rec = match OAuthStore.get_token(tok_hash.clone())? {
+        .Some(r) => r
+        .None => return
+    }
+    if rec.client_id != client.client_id {
+        return
+    }
+    let now = auth.core.WallClock.now_s()
+    match rec.kind {
+        .Refresh => OAuthStore.revoke_family(rec.family_id, now)?
+        .Access => OAuthStore.revoke_token(tok_hash, now)?
+    }
+}
+
+@derive(Eq, Show)
+pub struct IntrospectionResponse {
+    pub active: bool
+    pub sub: Option<str> = .None
+    pub client_id: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub token_type: Option<str> = .None
+    pub exp: Option<i64> = .None
+    pub iat: Option<i64> = .None
+}
+
+pub fn introspect_token(token: str) -> IntrospectionResponse needs {
+    OAuthStore,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    if token.is_empty() { return IntrospectionResponse { active: false } }
+    let rec = match OAuthStore.get_token(sha256_hex(token))? {
+        .Some(r) => r
+        .None => return IntrospectionResponse { active: false }
+    }
+    let now = auth.core.WallClock.now_s()
+    if rec.revoked_at is .Some(_) || rec.rotated_at is .Some(_) || now > rec.expires_at {
+        return IntrospectionResponse { active: false }
+    }
+    let ttype = match rec.kind {
+        .Access => "Bearer"
+        .Refresh => "refresh_token"
+    }
+    IntrospectionResponse {
+        active: true,
+        sub: .Some(rec.user_id),
+        client_id: .Some(rec.client_id),
+        scope: .Some(join_scopes(rec.scopes)),
+        token_type: .Some(ttype),
+        exp: .Some(rec.expires_at),
+        iat: .Some(rec.issued_at),
+    }
+}
+
+@derive(Eq, Show)
+pub struct UserInfoResponse {
+    pub sub: str
+    pub email: Option<str> = .None
+    pub email_verified: Option<bool> = .None
+}
+
+pub fn userinfo(access_token: str) -> UserInfoResponse needs {
+    OAuthStore,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    if access_token.is_empty() { fail .InvalidToken }
+    let rec = OAuthStore.get_token(sha256_hex(access_token))? ?? fail .InvalidToken
+    let now = auth.core.WallClock.now_s()
+    if rec.kind != .Access || rec.revoked_at is .Some(_) || now > rec.expires_at {
+        fail .InvalidToken
+    }
+    if !contains_str(rec.scopes.clone(), "openid") {
+        fail .InsufficientScope
+    }
+    let has_email = contains_str(rec.scopes, "email") && !rec.email.is_empty()
+    UserInfoResponse {
+        sub: rec.user_id,
+        email: if has_email { .Some(rec.email) } else { .None },
+        email_verified: if has_email { .Some(true) } else { .None },
+    }
+}

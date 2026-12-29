@@ -1,0 +1,555 @@
+/// Dedicated OAuth 2.1 / OIDC IdP / RFC 8628 Security Audit & Attack Regression Suite (caps: []).
+namespace auth.audit
+
+priv fn make_oauth_cfg() -> auth.oauth_server.OAuthServerConfig {
+    let seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("audit-idp-ed25519-seed-v1").view_of())
+    let sk = auth.oauth_server.IdpSigningKey.from_seed("audit-k1", seed) catch { _ =>
+        auth.oauth_server.IdpSigningKey { kid: "fallback", seed, public_key: [0u8; 32] }
+    }
+    auth.oauth_server.OAuthServerConfig {
+        issuer: "https://id.example.com",
+        key_ring: auth.oauth_server.IdpKeyRing.new(sk),
+    }
+}
+
+test "oauth_audit_1_open_redirect_and_loopback_prefix_bypass_blocked" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(101u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let web = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "Web App",
+                kind: .Confidential,
+                redirect_uris: ["https://app.example/cb"],
+                allow_loopback_redirect: false,
+            })?
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "CLI",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/callback", "http://[::1]/callback"],
+                allow_loopback_redirect: true,
+            })?
+
+            // Legitimate exact & RFC 8252 §7.3 loopback ephemeral ports MUST pass
+            assert(auth.oauth_server.validate_redirect_uri(web.client.clone(), "https://app.example/cb"))
+            assert(auth.oauth_server.validate_redirect_uri(cli.client.clone(), "http://127.0.0.1:54321/callback"))
+            assert(auth.oauth_server.validate_redirect_uri(cli.client.clone(), "http://[::1]:49999/callback"))
+
+            // Open redirect / prefix / userinfo / fragment / query / bad port attacks MUST all fail!
+            let bad_web: [str; 6] = [
+                "https://app.example/cb.evil.com",
+                "https://app.example/cb/extra",
+                "https://app.example/cb?next=evil",
+                "https://app.example/cb#frag",
+                "https://evil.com/cb",
+                "http://app.example/cb",
+            ]
+            for u in bad_web {
+                assert(!auth.oauth_server.validate_redirect_uri(web.client.clone(), u.clone()))
+            }
+
+            let bad_cli: [str; 8] = [
+                "http://127.0.0.1.evil.com:8080/callback",
+                "http://127.0.0.1@evil.com/callback",
+                "http://127.0.0.1:8080/callback?extra=1",
+                "http://127.0.0.1:8080/callback#frag",
+                "http://127.0.0.1:8080/other",
+                "http://127.0.0.1:0/callback",
+                "http://127.0.0.1:99999/callback",
+                "https://127.0.0.1:8080/callback",
+            ]
+            for u in bad_cli {
+                assert(!auth.oauth_server.validate_redirect_uri(cli.client.clone(), u.clone()))
+                let r: Result<auth.oauth_server.AuthorizeDecision, auth.oauth_server.OAuthError> = try auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                    client_id: cli.client.client_id.clone(),
+                    redirect_uri: u.clone(),
+                    response_type: "code",
+                    scope: "openid",
+                    code_challenge: auth.core.code_challenge_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")?,
+                    code_challenge_method: "S256",
+                }, "usr_1", cfg.clone())
+                assert(r.is_err())
+            }
+        }
+    }
+}
+
+test "oauth_audit_2_pkce_downgrade_missing_and_wrong_verifier_rejected" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(102u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "CLI",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+            })?
+            let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            let challenge = auth.core.code_challenge_s256(verifier)?
+
+            // 1. Missing PKCE for public client MUST be rejected
+            let r_missing: Result<auth.oauth_server.AuthorizeDecision, auth.oauth_server.OAuthError> = try auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:4444/cb",
+                response_type: "code",
+                scope: "openid",
+            }, "usr_1", cfg.clone())
+            assert(r_missing.is_err())
+
+            // 2. PKCE method "plain" MUST be rejected
+            let r_plain: Result<auth.oauth_server.AuthorizeDecision, auth.oauth_server.OAuthError> = try auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:4444/cb",
+                response_type: "code",
+                scope: "openid",
+                code_challenge: verifier,
+                code_challenge_method: "plain",
+            }, "usr_1", cfg.clone())
+            assert(r_plain.is_err())
+
+            // 3. Valid S256 start + wrong code_verifier at token exchange MUST be rejected
+            let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:4444/cb",
+                response_type: "code",
+                scope: "openid",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+            }, "usr_1", cfg.clone())?
+            let validated = match dec { .NeedsConsent(v) => v, .Approved(v) => v }
+            let grant = auth.oauth_server.approve_authorization(validated, "usr_1", "u@example.com", 1_700_000_000, true, cfg.clone())?
+            let bad_ex: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code,
+                redirect_uri: "http://127.0.0.1:4444/cb",
+                code_verifier: "wrong-verifier-of-valid-length-0123456789abcdef",
+            }, cfg.clone())
+            assert(bad_ex.is_err())
+        }
+    }
+}
+
+test "oauth_audit_3_auth_code_replay_immediately_revokes_entire_grant_family" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(103u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "CLI",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                first_party: true,
+            })?
+            let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            let challenge = auth.core.code_challenge_s256(verifier)?
+            let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:5000/cb",
+                response_type: "code",
+                scope: "openid email offline_access",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+            }, "usr_1", cfg.clone())?
+            let validated = match dec { .Approved(v) => v, .NeedsConsent(v) => v }
+            let grant = auth.oauth_server.approve_authorization(validated, "usr_1", "u@example.com", 1_700_000_000, false, cfg.clone())?
+
+            // Legitimate first exchange succeeds
+            let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code.clone(),
+                redirect_uri: "http://127.0.0.1:5000/cb",
+                code_verifier: verifier.clone(),
+            }, cfg.clone())?
+            let rt = tok.refresh_token ?? ""
+            assert(auth.oauth_server.introspect_token(tok.access_token.clone())?.active)
+            assert(auth.oauth_server.introspect_token(rt.clone())?.active)
+
+            // Attacker replays the same authorization code -> MUST fail AND revoke both access & refresh tokens!
+            let replay: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code,
+                redirect_uri: "http://127.0.0.1:5000/cb",
+                code_verifier: verifier,
+            }, cfg.clone())
+            assert(replay.is_err())
+            assert(!auth.oauth_server.introspect_token(tok.access_token)?.active)
+            assert(!auth.oauth_server.introspect_token(rt)?.active)
+        }
+    }
+}
+
+test "oauth_audit_4_cross_client_auth_code_theft_rejected" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(104u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let ca = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "Client A",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                first_party: true,
+            })?
+            let cb = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "Client B",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                first_party: true,
+            })?
+            let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            let challenge = auth.core.code_challenge_s256(verifier)?
+            let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: ca.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:5001/cb",
+                response_type: "code",
+                scope: "openid",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+            }, "usr_1", cfg.clone())?
+            let validated = match dec { .Approved(v) => v, .NeedsConsent(v) => v }
+            let grant = auth.oauth_server.approve_authorization(validated, "usr_1", "u@example.com", 1_700_000_000, false, cfg.clone())?
+
+            let stolen: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cb.client.client_id,
+                code: grant.code,
+                redirect_uri: "http://127.0.0.1:5001/cb",
+                code_verifier: verifier,
+            }, cfg.clone())
+            assert(stolen.is_err())
+        }
+    }
+}
+
+test "oauth_audit_5_refresh_token_reuse_revokes_entire_family" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(105u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "CLI",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                first_party: true,
+            })?
+            let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            let challenge = auth.core.code_challenge_s256(verifier)?
+            let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:5002/cb",
+                response_type: "code",
+                scope: "openid email offline_access",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+            }, "usr_1", cfg.clone())?
+            let validated = match dec { .Approved(v) => v, .NeedsConsent(v) => v }
+            let grant = auth.oauth_server.approve_authorization(validated, "usr_1", "u@example.com", 1_700_000_000, false, cfg.clone())?
+            let t1 = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code,
+                redirect_uri: "http://127.0.0.1:5002/cb",
+                code_verifier: verifier,
+            }, cfg.clone())?
+            let rt1 = t1.refresh_token ?? ""
+
+            // Rotate rt1 -> (at2, rt2)
+            let t2 = auth.oauth_server.refresh_access_token(cli.client.client_id.clone(), .None, rt1.clone(), .None, cfg.clone())?
+            let rt2 = t2.refresh_token ?? ""
+            assert(auth.oauth_server.introspect_token(t2.access_token.clone())?.active)
+            assert(auth.oauth_server.introspect_token(rt2.clone())?.active)
+
+            // Replay rotated rt1 -> MUST fail AND revoke at1, at2, rt2!
+            let reuse: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.refresh_access_token(cli.client.client_id.clone(), .None, rt1, .None, cfg.clone())
+            assert(reuse.is_err())
+            assert(!auth.oauth_server.introspect_token(t1.access_token)?.active)
+            assert(!auth.oauth_server.introspect_token(t2.access_token)?.active)
+            assert(!auth.oauth_server.introspect_token(rt2)?.active)
+        }
+    }
+}
+
+test "oauth_audit_6_scope_escalation_on_authorize_and_refresh_rejected" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(106u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "Limited Client",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                allowed_scopes: ["openid", "offline_access"],
+                first_party: true,
+            })?
+            let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            let challenge = auth.core.code_challenge_s256(verifier)?
+
+            // Requesting "email" not in allowed_scopes MUST fail
+            let esc_auth: Result<auth.oauth_server.AuthorizeDecision, auth.oauth_server.OAuthError> = try auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:5003/cb",
+                response_type: "code",
+                scope: "openid email",
+                code_challenge: challenge.clone(),
+                code_challenge_method: "S256",
+            }, "usr_1", cfg.clone())
+            assert(esc_auth.is_err())
+
+            // Valid grant with "openid offline_access", then attempt to up-scope to "openid email offline_access" during refresh -> MUST fail!
+            let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:5003/cb",
+                response_type: "code",
+                scope: "openid offline_access",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+            }, "usr_1", cfg.clone())?
+            let validated = match dec { .Approved(v) => v, .NeedsConsent(v) => v }
+            let grant = auth.oauth_server.approve_authorization(validated, "usr_1", "u@example.com", 1_700_000_000, false, cfg.clone())?
+            let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code,
+                redirect_uri: "http://127.0.0.1:5003/cb",
+                code_verifier: verifier,
+            }, cfg.clone())?
+            let rt = tok.refresh_token ?? ""
+            let esc_ref: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.refresh_access_token(
+                cli.client.client_id.clone(),
+                .None,
+                rt.clone(),
+                .Some("openid email"),
+                cfg.clone(),
+            )
+            assert(esc_ref.is_err())
+
+            // Down-scoping to "openid" MUST succeed!
+            let down = auth.oauth_server.refresh_access_token(
+                cli.client.client_id,
+                .None,
+                rt,
+                .Some("openid"),
+                cfg.clone(),
+            )?
+            assert(down.scope == "openid")
+        }
+    }
+}
+
+test "oauth_audit_7_device_flow_pending_slow_down_denied_expired_and_single_use" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(107u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "Headless CLI",
+                kind: .Public,
+                redirect_uris: [],
+                allowed_grants: [auth.oauth_server.GRANT_DEVICE_CODE, auth.oauth_server.GRANT_REFRESH_TOKEN],
+                allowed_scopes: ["openid", "email", "offline_access"],
+            })?
+            let cid = cli.client.client_id.clone()
+
+            // 1. authorization_pending + slow_down enforcement
+            let d1 = auth.oauth_server.start_device_authorization(cid.clone(), "openid email", "https://id.example.com/device", cfg.clone())?
+            let p1: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.poll_device_token(cid.clone(), .None, d1.device_code.clone(), cfg.clone())
+            assert(p1 == .Err(.AuthorizationPending))
+
+            // Polling again after only 2s (< 5s interval) MUST return SlowDown and bump interval to 10s!
+            auth.core.TestClock.advance(2)
+            let p2: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.poll_device_token(cid.clone(), .None, d1.device_code.clone(), cfg.clone())
+            assert(p2 == .Err(.SlowDown))
+
+            // Polling after 6s (< bumped 10s interval) MUST STILL return SlowDown!
+            auth.core.TestClock.advance(6)
+            let p3: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.poll_device_token(cid.clone(), .None, d1.device_code.clone(), cfg.clone())
+            assert(p3 == .Err(.SlowDown))
+
+            // Approve (case-insensitive without hyphen) and wait full bumped interval (15s) -> succeeds ONCE!
+            auth.oauth_server.approve_device_code(std.text.ascii_lower_str(d1.user_code), "usr_1", "u@example.com", 1_700_000_008)?
+            auth.core.TestClock.advance(16)
+            let tok = auth.oauth_server.poll_device_token(cid.clone(), .None, d1.device_code.clone(), cfg.clone())?
+            assert(!tok.access_token.is_empty())
+
+            // Re-polling consumed device_code MUST fail!
+            auth.core.TestClock.advance(20)
+            let p_again: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.poll_device_token(cid.clone(), .None, d1.device_code, cfg.clone())
+            assert(p_again.is_err())
+
+            // 2. access_denied
+            let d2 = auth.oauth_server.start_device_authorization(cid.clone(), "openid", "https://id.example.com/device", cfg.clone())?
+            auth.oauth_server.deny_device_code(d2.user_code, "usr_1")?
+            let p_den: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.poll_device_token(cid.clone(), .None, d2.device_code, cfg.clone())
+            assert(p_den == .Err(.AccessDenied))
+
+            // 3. expired_token
+            let d3 = auth.oauth_server.start_device_authorization(cid.clone(), "openid", "https://id.example.com/device", cfg.clone())?
+            auth.core.TestClock.advance(601)
+            let p_exp: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.poll_device_token(cid, .None, d3.device_code, cfg.clone())
+            assert(p_exp == .Err(.ExpiredToken))
+        }
+    }
+}
+
+test "oauth_audit_8_confidential_client_auth_and_secret_rotation" {
+    let cfg = make_oauth_cfg()
+    provide {
+        auth.core.Entropy.Deterministic(108u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let reg = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "Backend Partner",
+                kind: .Confidential,
+                redirect_uris: ["https://partner.example/callback"],
+                first_party: true,
+            })?
+            let sec1 = match reg.client_secret {
+                .Some(r) => r.expose().to_owned()
+                .None => { assert(false); "" }
+            }
+            // Secret MUST NOT be stored in plaintext
+            assert(reg.client.client_secret_hash != sec1)
+
+            // Missing or wrong secret MUST fail InvalidClient
+            let no_sec: Result<auth.oauth_server.OAuthClient, auth.oauth_server.OAuthError> = try auth.oauth_server.authenticate_client(reg.client.client_id.clone(), .None)
+            assert(no_sec == .Err(.InvalidClient))
+            let bad_sec: Result<auth.oauth_server.OAuthClient, auth.oauth_server.OAuthError> = try auth.oauth_server.authenticate_client(reg.client.client_id.clone(), .Some("vxcs_wrong"))
+            assert(bad_sec == .Err(.InvalidClient))
+
+            // Correct secret passes; after rotation, old secret fails and new secret passes
+            let _ = auth.oauth_server.authenticate_client(reg.client.client_id.clone(), .Some(sec1.clone()))?
+            let sec2 = auth.oauth_server.rotate_client_secret(reg.client.client_id.clone())?.expose().to_owned()
+            let old_res: Result<auth.oauth_server.OAuthClient, auth.oauth_server.OAuthError> = try auth.oauth_server.authenticate_client(reg.client.client_id.clone(), .Some(sec1))
+            assert(old_res == .Err(.InvalidClient))
+            let _ = auth.oauth_server.authenticate_client(reg.client.client_id, .Some(sec2))?
+        }
+    }
+}
+
+test "oauth_audit_9_id_token_ed25519_verified_against_jwks_including_key_rotation" {
+    let seed1: [u8; 32] = std.crypto.sha256(std.bytes.of_str("idp-rot-key-1").view_of())
+    let seed2: [u8; 32] = std.crypto.sha256(std.bytes.of_str("idp-rot-key-2").view_of())
+    let k1 = auth.oauth_server.IdpSigningKey.from_seed("kid-1", seed1)?
+    let k2 = auth.oauth_server.IdpSigningKey.from_seed("kid-2", seed2)?
+    let ring = auth.oauth_server.IdpKeyRing.rotate(auth.oauth_server.IdpKeyRing.new(k1), k2)
+    let cfg = auth.oauth_server.OAuthServerConfig {
+        issuer: "https://id.example.com",
+        key_ring: ring.clone(),
+    }
+
+    provide {
+        auth.core.Entropy.Deterministic(109u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.core.NonceStore.Memory,
+            auth.oauth_server.OAuthStore.Memory,
+            auth.oidc.JwsVerifier.Default,
+        } {
+            let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                name: "OIDC Relying Party",
+                kind: .Public,
+                redirect_uris: ["http://127.0.0.1/cb"],
+                allow_loopback_redirect: true,
+                first_party: true,
+            })?
+            let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            let challenge = auth.core.code_challenge_s256(verifier)?
+            let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                client_id: cli.client.client_id.clone(),
+                redirect_uri: "http://127.0.0.1:5009/cb",
+                response_type: "code",
+                scope: "openid email",
+                nonce: "oidc-nonce-99",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+            }, "usr_9", cfg.clone())?
+            let validated = match dec { .Approved(v) => v, .NeedsConsent(v) => v }
+            let grant = auth.oauth_server.approve_authorization(validated, "usr_9", "ray@studio.dev", 1_700_000_000, false, cfg.clone())?
+            let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                client_id: cli.client.client_id.clone(),
+                code: grant.code,
+                redirect_uri: "http://127.0.0.1:5009/cb",
+                code_verifier: verifier,
+            }, cfg.clone())?
+
+            // JWKS must publish BOTH keys (kid-1 & kid-2) for zero-downtime key rotation
+            let jwks = auth.oidc.parse_jwks(std.bytes.of_str(auth.oauth_server.jwks_json(ring)).view_of())?
+            assert(jwks.keys.len() == 2u64)
+
+            // Verify id_token signed by active key (kid-2) using auth.oidc.verify_id_token
+            let id_jwt = tok.id_token ?? ""
+            assert(!id_jwt.is_empty())
+            let claims = auth.oidc.verify_id_token(id_jwt.clone(), .Some(jwks.keys[1].clone()), .None, auth.oidc.IdTokenVerifyOptions {
+                provider_name: "verx-auth",
+                expected_issuer: "https://id.example.com",
+                expected_client_id: cli.client.client_id.clone(),
+                require_nonce: false,
+                require_verified_email: true,
+                access_token: .Some(tok.access_token.clone()),
+                clock_skew_s: 60,
+            })?
+            assert(claims.sub == "usr_9")
+            assert(claims.email == .Some("ray@studio.dev"))
+            assert(claims.nonce == .Some("oidc-nonce-99"))
+
+            // Verifying with wrong key (kid-1) MUST fail!
+            let wrong_key: Result<auth.oidc.IdTokenClaims, auth.core.AuthError> = try auth.oidc.verify_id_token(id_jwt, .Some(jwks.keys[0].clone()), .None, auth.oidc.IdTokenVerifyOptions {
+                provider_name: "verx-auth",
+                expected_issuer: "https://id.example.com",
+                expected_client_id: cli.client.client_id,
+                require_nonce: false,
+                require_verified_email: true,
+                access_token: .Some(tok.access_token.clone()),
+                clock_skew_s: 60,
+            })
+            assert(wrong_key.is_err())
+
+            // UserInfo with valid access_token MUST return sub + email
+            let ui = auth.oauth_server.userinfo(tok.access_token)?
+            assert(ui.sub == "usr_9" && ui.email == .Some("ray@studio.dev") && ui.email_verified == .Some(true))
+        }
+    }
+}

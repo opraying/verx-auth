@@ -1,0 +1,12 @@
+/// example.oauth_cli_flow — End-to-end CLI OAuth 2.1 (PKCE S256 loopback + RFC 8628 Device Flow + Ed25519 JWKS verification).
+Package {
+    name: "example.oauth_cli_flow"
+    version: "0.4.0"
+    entry: "main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "auth.core" }
+        Dep { name: "auth.oauth_server" }
+        Dep { name: "auth.oidc" }
+    ]
+}

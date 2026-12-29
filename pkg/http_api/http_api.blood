@@ -41,6 +41,7 @@ pub struct AuthApiConfig {
     pub passkey_require_uv: bool = false
     pub oidc_providers: Vec<OidcProviderConfig> = Vec.new<OidcProviderConfig>()
     pub csrf_enabled: bool = true
+    pub oauth_server: Option<auth.oauth_server.OAuthServerConfig> = .None
 }
 
 /// Format a hardened `__Host-session` Set-Cookie header value (HTTPS).

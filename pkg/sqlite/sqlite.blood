@@ -828,3 +828,382 @@ pub layer NonceStoreSqlite: auth.core.NonceStore needs { SqliteDb, auth.core.Ent
         .Some(binding)
     }
 }
+
+
+// --- 7. OAuthStoreSqlite (OAuth 2.1 / OIDC IdP / RFC 8628 Device Flow) ---
+
+priv fn join_lines(xs: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push_str("\n") }
+        out.push_str(xs[i].clone())
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn split_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if raw.is_empty() { return out }
+    for part in raw.split("\n") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+priv fn decode_oauth_client(rs: bsqlite.RowSet, row: u64) -> auth.oauth_server.OAuthClient {
+    let kind_str = cell_str(rs, row, 3u64)
+    let kind: auth.oauth_server.OAuthClientKind = if kind_str == "confidential" { .Confidential } else { .Public }
+    auth.oauth_server.OAuthClient {
+        client_id: cell_str(rs, row, 0u64),
+        org_id: cell_str(rs, row, 1u64),
+        name: cell_str(rs, row, 2u64),
+        kind,
+        client_secret_hash: cell_str(rs, row, 4u64),
+        redirect_uris: split_lines(cell_str(rs, row, 5u64)),
+        allow_loopback_redirect: cell_i64(rs, row, 6u64) != 0,
+        allowed_grants: auth.oauth_server.parse_scopes(cell_str(rs, row, 7u64)),
+        allowed_scopes: auth.oauth_server.parse_scopes(cell_str(rs, row, 8u64)),
+        first_party: cell_i64(rs, row, 9u64) != 0,
+        disabled: cell_i64(rs, row, 10u64) != 0,
+        created_at: cell_i64(rs, row, 11u64),
+    }
+}
+
+priv fn device_status_to_str(s: auth.oauth_server.DeviceCodeStatus) -> str {
+    match s {
+        .Pending => "pending"
+        .Approved => "approved"
+        .Denied => "denied"
+        .Consumed => "consumed"
+    }
+}
+
+priv fn device_status_from_str(s: str) -> auth.oauth_server.DeviceCodeStatus {
+    if s == "approved" { .Approved }
+    else if s == "denied" { .Denied }
+    else if s == "consumed" { .Consumed }
+    else { .Pending }
+}
+
+priv fn decode_device_code(rs: bsqlite.RowSet, row: u64) -> auth.oauth_server.OAuthDeviceCodeRecord {
+    auth.oauth_server.OAuthDeviceCodeRecord {
+        device_code_hash: cell_str(rs, row, 0u64),
+        user_code: cell_str(rs, row, 1u64),
+        client_id: cell_str(rs, row, 2u64),
+        scopes: auth.oauth_server.parse_scopes(cell_str(rs, row, 3u64)),
+        status: device_status_from_str(cell_str(rs, row, 4u64)),
+        user_id: cell_str(rs, row, 5u64),
+        email: cell_str(rs, row, 6u64),
+        auth_time: cell_i64(rs, row, 7u64),
+        interval: cell_i64(rs, row, 8u64),
+        last_poll_at: cell_i64(rs, row, 9u64),
+        expires_at: cell_i64(rs, row, 10u64),
+    }
+}
+
+pub layer OAuthStoreSqlite: auth.oauth_server.OAuthStore needs { SqliteDb } {
+    fn put_client(client: auth.oauth_server.OAuthClient) fails { auth.oauth_server.OAuthError } {
+        let kind_s = match client.kind { .Public => "public", .Confidential => "confidential" }
+        let n = SqliteDb.exec_params(
+            "INSERT OR REPLACE INTO oauth_clients (client_id, org_id, name, kind, client_secret_hash, redirect_uris_text, allow_loopback, allowed_grants_text, allowed_scopes_text, first_party, disabled, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            [
+                val_text(client.client_id.clone()),
+                val_text(client.org_id.clone()),
+                val_text(client.name.clone()),
+                val_text(kind_s),
+                val_text(client.client_secret_hash.clone()),
+                val_text(join_lines(client.redirect_uris.clone())),
+                .Int(if client.allow_loopback_redirect { 1 } else { 0 }),
+                val_text(auth.oauth_server.join_scopes(client.allowed_grants.clone())),
+                val_text(auth.oauth_server.join_scopes(client.allowed_scopes.clone())),
+                .Int(if client.first_party { 1 } else { 0 }),
+                .Int(if client.disabled { 1 } else { 0 }),
+                .Int(client.created_at),
+            ]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_put_client" } }
+    }
+
+    fn get_client(client_id: str) -> Option<auth.oauth_server.OAuthClient> fails { auth.oauth_server.OAuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT client_id, org_id, name, kind, client_secret_hash, redirect_uris_text, allow_loopback, allowed_grants_text, allowed_scopes_text, first_party, disabled, created_at FROM oauth_clients WHERE client_id = ?1",
+            [val_text(client_id)]
+        ) {
+            .Some(r) => r
+            .None => fail .ServerError { detail: "sqlite_oauth_get_client" }
+        }
+        if rs.is_empty() { return .None }
+        .Some(decode_oauth_client(rs, 0u64))
+    }
+
+    fn list_clients(org_id: Option<str>) -> Vec<auth.oauth_server.OAuthClient> fails { auth.oauth_server.OAuthError } {
+        let rs = match org_id {
+            .Some(oid) => match SqliteDb.query_params(
+                "SELECT client_id, org_id, name, kind, client_secret_hash, redirect_uris_text, allow_loopback, allowed_grants_text, allowed_scopes_text, first_party, disabled, created_at FROM oauth_clients WHERE org_id = ?1 ORDER BY created_at ASC",
+                [val_text(oid)]
+            ) {
+                .Some(r) => r
+                .None => fail .ServerError { detail: "sqlite_oauth_list_clients" }
+            }
+            .None => match SqliteDb.query_params(
+                "SELECT client_id, org_id, name, kind, client_secret_hash, redirect_uris_text, allow_loopback, allowed_grants_text, allowed_scopes_text, first_party, disabled, created_at FROM oauth_clients ORDER BY created_at ASC",
+                []
+            ) {
+                .Some(r) => r
+                .None => fail .ServerError { detail: "sqlite_oauth_list_clients" }
+            }
+        }
+        let out: Vec<auth.oauth_server.OAuthClient> = Vec.new<auth.oauth_server.OAuthClient>()
+        let i: u64 = 0u64
+        while i < rs.len() {
+            out.push(decode_oauth_client(rs, i))
+            i = i + 1u64
+        }
+        out
+    }
+
+    fn delete_client(client_id: str) -> bool fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params("DELETE FROM oauth_clients WHERE client_id = ?1", [val_text(client_id)])
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_delete_client" } }
+        n > 0
+    }
+
+    fn put_consent(consent: auth.oauth_server.OAuthConsentRecord) fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "INSERT OR REPLACE INTO oauth_consents (user_id, client_id, scopes_text, granted_at) VALUES (?1, ?2, ?3, ?4)",
+            [
+                val_text(consent.user_id.clone()),
+                val_text(consent.client_id.clone()),
+                val_text(auth.oauth_server.join_scopes(consent.scopes.clone())),
+                .Int(consent.granted_at),
+            ]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_put_consent" } }
+    }
+
+    fn get_consent(user_id: str, client_id: str) -> Option<auth.oauth_server.OAuthConsentRecord> fails { auth.oauth_server.OAuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT user_id, client_id, scopes_text, granted_at FROM oauth_consents WHERE user_id = ?1 AND client_id = ?2",
+            [val_text(user_id), val_text(client_id)]
+        ) {
+            .Some(r) => r
+            .None => fail .ServerError { detail: "sqlite_oauth_get_consent" }
+        }
+        if rs.is_empty() { return .None }
+        .Some(auth.oauth_server.OAuthConsentRecord {
+            user_id: cell_str(rs, 0u64, 0u64),
+            client_id: cell_str(rs, 0u64, 1u64),
+            scopes: auth.oauth_server.parse_scopes(cell_str(rs, 0u64, 2u64)),
+            granted_at: cell_i64(rs, 0u64, 3u64),
+        })
+    }
+
+    fn delete_consent(user_id: str, client_id: str) fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "DELETE FROM oauth_consents WHERE user_id = ?1 AND client_id = ?2",
+            [val_text(user_id), val_text(client_id)]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_delete_consent" } }
+    }
+
+    fn put_auth_code(record: auth.oauth_server.OAuthAuthCodeRecord) fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "INSERT INTO oauth_auth_codes (code_hash, client_id, user_id, email, redirect_uri, family_id, scopes_text, code_challenge, nonce, auth_time, expires_at, consumed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            [
+                val_text(record.code_hash.clone()),
+                val_text(record.client_id.clone()),
+                val_text(record.user_id.clone()),
+                val_text(record.email.clone()),
+                val_text(record.redirect_uri.clone()),
+                val_text(record.family_id.clone()),
+                val_text(auth.oauth_server.join_scopes(record.scopes.clone())),
+                val_text(record.code_challenge.clone()),
+                val_text(record.nonce.clone()),
+                .Int(record.auth_time),
+                .Int(record.expires_at),
+                .Int(if record.consumed { 1 } else { 0 }),
+            ]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_put_auth_code" } }
+    }
+
+    fn get_auth_code(code_hash: str) -> Option<auth.oauth_server.OAuthAuthCodeRecord> fails { auth.oauth_server.OAuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT code_hash, client_id, user_id, email, redirect_uri, family_id, scopes_text, code_challenge, nonce, auth_time, expires_at, consumed FROM oauth_auth_codes WHERE code_hash = ?1",
+            [val_text(code_hash)]
+        ) {
+            .Some(r) => r
+            .None => fail .ServerError { detail: "sqlite_oauth_get_auth_code" }
+        }
+        if rs.is_empty() { return .None }
+        .Some(auth.oauth_server.OAuthAuthCodeRecord {
+            code_hash: cell_str(rs, 0u64, 0u64),
+            client_id: cell_str(rs, 0u64, 1u64),
+            user_id: cell_str(rs, 0u64, 2u64),
+            email: cell_str(rs, 0u64, 3u64),
+            redirect_uri: cell_str(rs, 0u64, 4u64),
+            family_id: cell_str(rs, 0u64, 5u64),
+            scopes: auth.oauth_server.parse_scopes(cell_str(rs, 0u64, 6u64)),
+            code_challenge: cell_str(rs, 0u64, 7u64),
+            nonce: cell_str(rs, 0u64, 8u64),
+            auth_time: cell_i64(rs, 0u64, 9u64),
+            expires_at: cell_i64(rs, 0u64, 10u64),
+            consumed: cell_i64(rs, 0u64, 11u64) != 0,
+        })
+    }
+
+    fn consume_auth_code(code_hash: str) -> bool fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "UPDATE oauth_auth_codes SET consumed = 1 WHERE code_hash = ?1 AND consumed = 0",
+            [val_text(code_hash)]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_consume_auth_code" } }
+        n > 0
+    }
+
+    fn put_device_code(record: auth.oauth_server.OAuthDeviceCodeRecord) fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "INSERT INTO oauth_device_codes (device_code_hash, user_code, client_id, scopes_text, status, user_id, email, auth_time, poll_interval, last_poll_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            [
+                val_text(record.device_code_hash.clone()),
+                val_text(record.user_code.clone()),
+                val_text(record.client_id.clone()),
+                val_text(auth.oauth_server.join_scopes(record.scopes.clone())),
+                val_text(device_status_to_str(record.status)),
+                val_text(record.user_id.clone()),
+                val_text(record.email.clone()),
+                .Int(record.auth_time),
+                .Int(record.interval),
+                .Int(record.last_poll_at),
+                .Int(record.expires_at),
+            ]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_put_device_code" } }
+    }
+
+    fn get_device_code(device_code_hash: str) -> Option<auth.oauth_server.OAuthDeviceCodeRecord> fails { auth.oauth_server.OAuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT device_code_hash, user_code, client_id, scopes_text, status, user_id, email, auth_time, poll_interval, last_poll_at, expires_at FROM oauth_device_codes WHERE device_code_hash = ?1",
+            [val_text(device_code_hash)]
+        ) {
+            .Some(r) => r
+            .None => fail .ServerError { detail: "sqlite_oauth_get_device_code" }
+        }
+        if rs.is_empty() { return .None }
+        .Some(decode_device_code(rs, 0u64))
+    }
+
+    fn get_device_code_by_user_code(user_code: str) -> Option<auth.oauth_server.OAuthDeviceCodeRecord> fails { auth.oauth_server.OAuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT device_code_hash, user_code, client_id, scopes_text, status, user_id, email, auth_time, poll_interval, last_poll_at, expires_at FROM oauth_device_codes WHERE user_code = ?1",
+            [val_text(user_code)]
+        ) {
+            .Some(r) => r
+            .None => fail .ServerError { detail: "sqlite_oauth_get_device_by_user_code" }
+        }
+        if rs.is_empty() { return .None }
+        .Some(decode_device_code(rs, 0u64))
+    }
+
+    fn update_device_code(record: auth.oauth_server.OAuthDeviceCodeRecord) fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "UPDATE oauth_device_codes SET status = ?1, user_id = ?2, email = ?3, auth_time = ?4, poll_interval = ?5, last_poll_at = ?6 WHERE device_code_hash = ?7",
+            [
+                val_text(device_status_to_str(record.status)),
+                val_text(record.user_id.clone()),
+                val_text(record.email.clone()),
+                .Int(record.auth_time),
+                .Int(record.interval),
+                .Int(record.last_poll_at),
+                val_text(record.device_code_hash.clone()),
+            ]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_update_device_code" } }
+    }
+
+    fn consume_device_code(device_code_hash: str) -> bool fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "UPDATE oauth_device_codes SET status = 'consumed' WHERE device_code_hash = ?1 AND status = 'approved'",
+            [val_text(device_code_hash)]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_consume_device_code" } }
+        n > 0
+    }
+
+    fn put_token(record: auth.oauth_server.OAuthTokenRecord) fails { auth.oauth_server.OAuthError } {
+        let kind_s = match record.kind { .Access => "access", .Refresh => "refresh" }
+        let rot_v: bsqlite.OwnedVal = match record.rotated_at { .Some(t) => .Int(t), .None => .Null }
+        let rev_v: bsqlite.OwnedVal = match record.revoked_at { .Some(t) => .Int(t), .None => .Null }
+        let n = SqliteDb.exec_params(
+            "INSERT INTO oauth_tokens (token_hash, kind, family_id, client_id, user_id, email, scopes_text, issued_at, expires_at, auth_time, rotated_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            [
+                val_text(record.token_hash.clone()),
+                val_text(kind_s),
+                val_text(record.family_id.clone()),
+                val_text(record.client_id.clone()),
+                val_text(record.user_id.clone()),
+                val_text(record.email.clone()),
+                val_text(auth.oauth_server.join_scopes(record.scopes.clone())),
+                .Int(record.issued_at),
+                .Int(record.expires_at),
+                .Int(record.auth_time),
+                rot_v,
+                rev_v,
+            ]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_put_token" } }
+    }
+
+    fn get_token(token_hash: str) -> Option<auth.oauth_server.OAuthTokenRecord> fails { auth.oauth_server.OAuthError } {
+        let rs = match SqliteDb.query_params(
+            "SELECT token_hash, kind, family_id, client_id, user_id, email, scopes_text, issued_at, expires_at, auth_time, rotated_at, revoked_at FROM oauth_tokens WHERE token_hash = ?1",
+            [val_text(token_hash)]
+        ) {
+            .Some(r) => r
+            .None => fail .ServerError { detail: "sqlite_oauth_get_token" }
+        }
+        if rs.is_empty() { return .None }
+        let kind: auth.oauth_server.OAuthTokenKind = if cell_str(rs, 0u64, 1u64) == "refresh" { .Refresh } else { .Access }
+        .Some(auth.oauth_server.OAuthTokenRecord {
+            token_hash: cell_str(rs, 0u64, 0u64),
+            kind,
+            family_id: cell_str(rs, 0u64, 2u64),
+            client_id: cell_str(rs, 0u64, 3u64),
+            user_id: cell_str(rs, 0u64, 4u64),
+            email: cell_str(rs, 0u64, 5u64),
+            scopes: auth.oauth_server.parse_scopes(cell_str(rs, 0u64, 6u64)),
+            issued_at: cell_i64(rs, 0u64, 7u64),
+            expires_at: cell_i64(rs, 0u64, 8u64),
+            auth_time: cell_i64(rs, 0u64, 9u64),
+            rotated_at: cell_opt_i64(rs, 0u64, 10u64),
+            revoked_at: cell_opt_i64(rs, 0u64, 11u64),
+        })
+    }
+
+    fn mark_token_rotated(token_hash: str, now: i64) -> bool fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "UPDATE oauth_tokens SET rotated_at = ?1 WHERE token_hash = ?2 AND rotated_at IS NULL",
+            [.Int(now), val_text(token_hash)]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_mark_rotated" } }
+        n > 0
+    }
+
+    fn revoke_token(token_hash: str, now: i64) fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "UPDATE oauth_tokens SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL",
+            [.Int(now), val_text(token_hash)]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_revoke_token" } }
+    }
+
+    fn revoke_family(family_id: str, now: i64) fails { auth.oauth_server.OAuthError } {
+        let n = SqliteDb.exec_params(
+            "UPDATE oauth_tokens SET revoked_at = ?1 WHERE family_id = ?2 AND revoked_at IS NULL",
+            [.Int(now), val_text(family_id)]
+        )
+        if n < 0 { fail .ServerError { detail: "sqlite_oauth_revoke_family" } }
+    }
+}

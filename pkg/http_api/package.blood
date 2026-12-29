@@ -11,5 +11,6 @@ Package {
         Dep { name: "auth.totp" }
         Dep { name: "auth.passkey" }
         Dep { name: "auth.oidc" }
+        Dep { name: "auth.oauth_server" }
     ]
 }

@@ -1,0 +1,571 @@
+/// OAuth 2.1 Authorization Server + OIDC Identity Provider + RFC 8628 Device Flow HTTP routes for auth.http_api.
+namespace auth.http_api
+
+/// Register OAuth 2.1 / OIDC IdP / Device Flow routes on a Blood http.RouterBuilder (route IDs 60..69).
+pub fn register_oauth_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/.well-known/openid-configuration", 60u32)?
+    b.add(.Get, "/.well-known/jwks.json", 61u32)?
+    b.add(.Get, "/oauth/authorize", 62u32)?
+    b.add(.Post, "/oauth/authorize", 63u32)?
+    b.add(.Post, "/oauth/token", 64u32)?
+    b.add(.Post, "/oauth/device/authorize", 65u32)?
+    b.add(.Post, "/oauth/device/verify", 66u32)?
+    b.add(.Post, "/oauth/revoke", 67u32)?
+    b.add(.Post, "/oauth/introspect", 68u32)?
+    b.add(.Get, "/oauth/userinfo", 69u32)?
+}
+
+/// Register all verx-auth routes including OAuth 2.1 / OIDC Provider endpoints.
+pub fn register_all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    register_routes(mut b)?
+    register_oauth_routes(mut b)?
+}
+
+/// Returns true when path belongs to the OAuth 2.1 / OIDC Provider route space.
+pub fn is_oauth_path(path: str) -> bool {
+    path == "/.well-known/openid-configuration" ||
+    path == "/.well-known/jwks.json" ||
+    path == "/oauth" ||
+    path.starts_with("/oauth/")
+}
+
+// --- OAuth HTTP encoding & auth helpers ---
+
+priv fn oauth_json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Pragma", "no-cache")
+}
+
+priv fn oauth_error_response(e: auth.oauth_server.OAuthError) -> http.Response {
+    let status = auth.oauth_server.OAuthError.http_status(e.clone())
+    let code = auth.oauth_server.OAuthError.error_code(e.clone())
+    let resp = oauth_json_response(status, "{\"error\":${q(code)}}")
+    if status == 401u16 {
+        resp.with_header("WWW-Authenticate", "Basic realm=\"verx-auth\"")
+    } else {
+        resp
+    }
+}
+
+priv fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn form_urldecode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '+' {
+            out.push(' ')
+            i = i + 1u64
+        } else if b == '%' && i + 2u64 < bytes.len() {
+            let hi = hex_val(bytes[i + 1u64])
+            let lo = hex_val(bytes[i + 2u64])
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo).to_u8())
+                i = i + 3u64
+            } else {
+                out.push(b)
+                i = i + 1u64
+            }
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_form_pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    if raw.trim().is_empty() { return out }
+    for pair in raw.split("&") {
+        if pair.is_empty() { continue }
+        match (try pair.find("=")).ok() {
+            .Some(eq_i) => {
+                let k = form_urldecode(pair[0..eq_i].clone())
+                let v = form_urldecode(pair[(eq_i + 1u64)..pair.len()].clone())
+                out.push((k.clone(), v))
+            }
+            .None => {
+                out.push((form_urldecode(pair.clone()), ""))
+            }
+        }
+    }
+    out
+}
+
+priv fn form_get(pairs: Vec<(str, str)>, key: str) -> str {
+    for (k, v) in pairs {
+        if k == key { return v.clone() }
+    }
+    ""
+}
+
+priv fn form_opt(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    for (k, v) in pairs {
+        if k == key && !v.is_empty() { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn b64_std_val(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i32() + 26 }
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    -1
+}
+
+priv fn b64_std_decode(encoded: str) -> Option<Vec<u8>> {
+    let s = encoded.trim()
+    let raw = std.bytes.of_str(s)
+    if raw.is_empty() || raw.len() % 4u64 != 0u64 { return .None }
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c0 = raw[i]
+        let c1 = raw[i + 1u64]
+        let c2 = raw[i + 2u64]
+        let c3 = raw[i + 3u64]
+        let v0 = b64_std_val(c0)
+        let v1 = b64_std_val(c1)
+        if v0 < 0 || v1 < 0 { return .None }
+        if c2 == '=' && c3 == '=' {
+            let n: u32 = ((v0.to_u32()) << 6u32) | (v1.to_u32())
+            out.push(((n >> 4u32) & 0xFFu32).to_u8())
+        } else if c3 == '=' {
+            let v2 = b64_std_val(c2)
+            if v2 < 0 { return .None }
+            let n: u32 = ((v0.to_u32()) << 12u32) | ((v1.to_u32()) << 6u32) | (v2.to_u32())
+            out.push(((n >> 10u32) & 0xFFu32).to_u8())
+            out.push(((n >> 2u32) & 0xFFu32).to_u8())
+        } else {
+            let v2 = b64_std_val(c2)
+            let v3 = b64_std_val(c3)
+            if v2 < 0 || v3 < 0 { return .None }
+            let n: u32 = ((v0.to_u32()) << 18u32) | ((v1.to_u32()) << 12u32) | ((v2.to_u32()) << 6u32) | (v3.to_u32())
+            out.push(((n >> 16u32) & 0xFFu32).to_u8())
+            out.push(((n >> 8u32) & 0xFFu32).to_u8())
+            out.push((n & 0xFFu32).to_u8())
+        }
+        i = i + 4u64
+    }
+    .Some(out)
+}
+
+/// Extract (client_id, client_secret) from HTTP Basic auth header or form body.
+priv fn extract_client_credentials(req: http.Request, pairs: Vec<(str, str)>) -> (str, Option<str>) {
+    if req.header("authorization") is .Some(hdr) {
+        let trimmed = hdr.trim()
+        if trimmed.starts_with("Basic ") || trimmed.starts_with("basic ") {
+            let b64 = trimmed[6..trimmed.len()].clone()
+            if b64_std_decode(b64) is .Some(dec) {
+                let decoded = std.text.from_utf8_lossy(dec.view_of())
+                if (try decoded.find(":")).ok() is .Some(colon) {
+                    let cid = form_urldecode(decoded[0..colon].clone())
+                    let csec = form_urldecode(decoded[(colon + 1u64)..decoded.len()].clone())
+                    return (cid, .Some(csec))
+                }
+            }
+        }
+    }
+    (form_get(pairs.clone(), "client_id"), form_opt(pairs, "client_secret"))
+}
+
+priv fn extract_bearer_token(req: http.Request) -> Option<str> {
+    let hdr = req.header("authorization") ?? return .None
+    let trimmed = hdr.trim()
+    if trimmed.starts_with("Bearer ") || trimmed.starts_with("bearer ") {
+        let tok = trimmed[7..trimmed.len()].trim().clone()
+        if !tok.is_empty() { return .Some(tok) }
+    }
+    .None
+}
+
+priv fn parse_oauth_body_pairs(req: http.Request) -> Vec<(str, str)> {
+    let raw = std.text.from_utf8_lossy(req.body_bytes())
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let cur = std.json.Cursor.new(req.body_bytes())
+        let keys: [str; 13] = [
+            "grant_type", "client_id", "client_secret", "code", "redirect_uri",
+            "code_verifier", "refresh_token", "device_code", "user_code",
+            "scope", "token", "action", "state",
+        ]
+        let out: Vec<(str, str)> = Vec.new<(str, str)>()
+        for k in keys {
+            let v_opt = cur.opt_str(k.clone()) catch { _ => .None }
+            if v_opt is .Some(v) {
+                out.push((k.clone(), v.clone()))
+            }
+        }
+        return out
+    }
+    parse_form_pairs(raw)
+}
+
+priv fn token_response_json(t: auth.oauth_server.TokenResponse) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"access_token\":")
+    out.push_str(q(t.access_token))
+    out.push_str(",\"token_type\":")
+    out.push_str(q(t.token_type))
+    out.push_str(",\"expires_in\":${t.expires_in},\"scope\":")
+    out.push_str(q(t.scope))
+    if t.refresh_token is .Some(rt) {
+        out.push_str(",\"refresh_token\":")
+        out.push_str(q(rt))
+    }
+    if t.id_token is .Some(idt) {
+        out.push_str(",\"id_token\":")
+        out.push_str(q(idt))
+    }
+    out.push_str("}")
+    out.finish()
+}
+
+priv fn build_redirect_location(redirect_uri: str, code: str, state: str) -> str {
+    let sep = if redirect_uri.contains("?") { "&" } else { "?" }
+    if state.is_empty() {
+        "${redirect_uri}${sep}code=${code}"
+    } else {
+        "${redirect_uri}${sep}code=${code}&state=${state}"
+    }
+}
+
+priv fn resolve_user_email(user_id: str) -> str needs { auth.otp.AccountStore } {
+    let acct = auth.otp.AccountStore.get_by_id(user_id) catch { _ => .None }
+    match acct {
+        .Some(a) => a.email
+        .None => ""
+    }
+}
+
+// --- Route Handlers ---
+
+priv fn handle_oauth_authorize_get(
+    req: http.Request,
+    cfg: AuthApiConfig,
+    ocfg: auth.oauth_server.OAuthServerConfig,
+) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.session.SessionStore,
+    auth.otp.AccountStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} {
+    let active = authenticate_http_request(req, cfg.clone()) catch { e => return error_response(e) }
+    let pairs = parse_form_pairs(std.text.from_utf8_lossy(req.query()))
+    let auth_req = auth.oauth_server.AuthorizeRequest {
+        client_id: form_get(pairs.clone(), "client_id"),
+        redirect_uri: form_get(pairs.clone(), "redirect_uri"),
+        response_type: form_get(pairs.clone(), "response_type"),
+        scope: form_get(pairs.clone(), "scope"),
+        state: form_get(pairs.clone(), "state"),
+        nonce: form_get(pairs.clone(), "nonce"),
+        code_challenge: form_get(pairs.clone(), "code_challenge"),
+        code_challenge_method: form_get(pairs, "code_challenge_method"),
+    }
+    let dec = auth.oauth_server.start_authorization(auth_req, active.session.user_id.clone(), ocfg.clone()) catch { e => return oauth_error_response(e) }
+    match dec {
+        .Approved(validated) => {
+            let email = resolve_user_email(active.session.user_id.clone())
+            let grant = auth.oauth_server.approve_authorization(
+                validated,
+                active.session.user_id,
+                email,
+                active.session.fresh_since,
+                false,
+                ocfg,
+            ) catch { e => return oauth_error_response(e) }
+            let loc = build_redirect_location(grant.redirect_uri, grant.code, grant.state)
+            http.Response.text(302u16, "")
+                .with_header("Location", loc)
+                .with_header("Cache-Control", "no-store")
+        }
+        .NeedsConsent(v) => {
+            oauth_json_response(
+                200u16,
+                "{\"status\":\"consent_required\",\"client_id\":${q(v.client_id)},\"client_name\":${q(v.client_name)},\"redirect_uri\":${q(v.redirect_uri)},\"scope\":${q(auth.oauth_server.join_scopes(v.scopes))},\"state\":${q(v.state)}}",
+            )
+        }
+    }
+}
+
+priv fn handle_oauth_authorize_post(
+    req: http.Request,
+    cfg: AuthApiConfig,
+    ocfg: auth.oauth_server.OAuthServerConfig,
+) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.session.SessionStore,
+    auth.otp.AccountStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} {
+    let active = authenticate_http_request(req, cfg.clone()) catch { e => return error_response(e) }
+    let pairs = parse_oauth_body_pairs(req)
+    let action = form_get(pairs.clone(), "action")
+    let auth_req = auth.oauth_server.AuthorizeRequest {
+        client_id: form_get(pairs.clone(), "client_id"),
+        redirect_uri: form_get(pairs.clone(), "redirect_uri"),
+        response_type: if form_get(pairs.clone(), "response_type").is_empty() { "code" } else { form_get(pairs.clone(), "response_type") },
+        scope: form_get(pairs.clone(), "scope"),
+        state: form_get(pairs.clone(), "state"),
+        nonce: form_get(pairs.clone(), "nonce"),
+        code_challenge: form_get(pairs.clone(), "code_challenge"),
+        code_challenge_method: form_get(pairs, "code_challenge_method"),
+    }
+    let dec = auth.oauth_server.start_authorization(auth_req, active.session.user_id.clone(), ocfg.clone()) catch { e => return oauth_error_response(e) }
+    let validated = match dec {
+        .Approved(v) => v
+        .NeedsConsent(v) => v
+    }
+    if action == "deny" {
+        return oauth_error_response(.AccessDenied)
+    }
+    let email = resolve_user_email(active.session.user_id.clone())
+    let grant = auth.oauth_server.approve_authorization(
+        validated,
+        active.session.user_id,
+        email,
+        active.session.fresh_since,
+        true,
+        ocfg,
+    ) catch { e => return oauth_error_response(e) }
+    let loc = build_redirect_location(grant.redirect_uri, grant.code, grant.state)
+    http.Response.text(302u16, "")
+        .with_header("Location", loc)
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn handle_oauth_token(
+    req: http.Request,
+    ocfg: auth.oauth_server.OAuthServerConfig,
+) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} {
+    let pairs = parse_oauth_body_pairs(req)
+    let grant_type = form_get(pairs.clone(), "grant_type")
+    let (client_id, client_secret) = extract_client_credentials(req, pairs.clone())
+
+    if grant_type == auth.oauth_server.GRANT_AUTH_CODE {
+        let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+            client_id,
+            client_secret,
+            code: form_get(pairs.clone(), "code"),
+            redirect_uri: form_get(pairs.clone(), "redirect_uri"),
+            code_verifier: form_get(pairs, "code_verifier"),
+        }, ocfg) catch { e => return oauth_error_response(e) }
+        return oauth_json_response(200u16, token_response_json(tok))
+    }
+
+    if grant_type == auth.oauth_server.GRANT_REFRESH_TOKEN {
+        let tok = auth.oauth_server.refresh_access_token(
+            client_id,
+            client_secret,
+            form_get(pairs.clone(), "refresh_token"),
+            form_opt(pairs, "scope"),
+            ocfg,
+        ) catch { e => return oauth_error_response(e) }
+        return oauth_json_response(200u16, token_response_json(tok))
+    }
+
+    if grant_type == auth.oauth_server.GRANT_DEVICE_CODE {
+        let tok = auth.oauth_server.poll_device_token(
+            client_id,
+            client_secret,
+            form_get(pairs, "device_code"),
+            ocfg,
+        ) catch { e => return oauth_error_response(e) }
+        return oauth_json_response(200u16, token_response_json(tok))
+    }
+
+    oauth_error_response(.UnsupportedGrantType)
+}
+
+priv fn handle_oauth_device_authorize(
+    req: http.Request,
+    ocfg: auth.oauth_server.OAuthServerConfig,
+) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} {
+    let pairs = parse_oauth_body_pairs(req)
+    let (client_id, _) = extract_client_credentials(req, pairs.clone())
+    let scope = form_get(pairs, "scope")
+    let base = if ocfg.issuer.ends_with("/") { ocfg.issuer[0..(ocfg.issuer.len() - 1u64)].clone() } else { ocfg.issuer.clone() }
+    let dev = auth.oauth_server.start_device_authorization(
+        client_id,
+        scope,
+        "${base}/oauth/device/verify",
+        ocfg,
+    ) catch { e => return oauth_error_response(e) }
+    oauth_json_response(
+        200u16,
+        "{\"device_code\":${q(dev.device_code)},\"user_code\":${q(dev.user_code)},\"verification_uri\":${q(dev.verification_uri)},\"verification_uri_complete\":${q(dev.verification_uri_complete)},\"expires_in\":${dev.expires_in},\"interval\":${dev.interval}}",
+    )
+}
+
+priv fn handle_oauth_device_verify(
+    req: http.Request,
+    cfg: AuthApiConfig,
+) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.session.SessionStore,
+    auth.otp.AccountStore,
+    auth.core.WallClock,
+} {
+    let active = authenticate_http_request(req, cfg.clone()) catch { e => return error_response(e) }
+    let pairs = parse_oauth_body_pairs(req)
+    let user_code = form_get(pairs.clone(), "user_code")
+    let action = form_get(pairs, "action")
+    if action == "deny" {
+        auth.oauth_server.deny_device_code(user_code, active.session.user_id) catch { e => return oauth_error_response(e) }
+        return oauth_json_response(200u16, "{\"ok\":true,\"status\":\"denied\"}")
+    }
+    let email = resolve_user_email(active.session.user_id.clone())
+    auth.oauth_server.approve_device_code(user_code, active.session.user_id, email, active.session.fresh_since) catch { e => return oauth_error_response(e) }
+    oauth_json_response(200u16, "{\"ok\":true,\"status\":\"approved\"}")
+}
+
+priv fn handle_oauth_revoke(req: http.Request) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.core.WallClock,
+} {
+    let pairs = parse_oauth_body_pairs(req)
+    let (client_id, client_secret) = extract_client_credentials(req, pairs.clone())
+    let token = form_get(pairs, "token")
+    auth.oauth_server.revoke_token(client_id, client_secret, token) catch { e => return oauth_error_response(e) }
+    oauth_json_response(200u16, "{\"ok\":true}")
+}
+
+priv fn handle_oauth_introspect(req: http.Request) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.core.WallClock,
+} {
+    let pairs = parse_oauth_body_pairs(req)
+    let (client_id, client_secret) = extract_client_credentials(req, pairs.clone())
+    let _ = auth.oauth_server.authenticate_client(client_id, client_secret) catch { e => return oauth_error_response(e) }
+    let info = auth.oauth_server.introspect_token(form_get(pairs, "token")) catch { e => return oauth_error_response(e) }
+    if !info.active {
+        return oauth_json_response(200u16, "{\"active\":false}")
+    }
+    oauth_json_response(
+        200u16,
+        "{\"active\":true,\"sub\":${q(info.sub ?? "")},\"client_id\":${q(info.client_id ?? "")},\"scope\":${q(info.scope ?? "")},\"token_type\":${q(info.token_type ?? "")},\"exp\":${info.exp ?? 0},\"iat\":${info.iat ?? 0}}",
+    )
+}
+
+priv fn handle_oauth_userinfo(req: http.Request) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.core.WallClock,
+} {
+    let tok = extract_bearer_token(req) ?? return oauth_error_response(.InvalidToken)
+    let ui = auth.oauth_server.userinfo(tok) catch { e => return oauth_error_response(e) }
+    let out = std.text.Builder.new()
+    out.push_str("{\"sub\":")
+    out.push_str(q(ui.sub))
+    if ui.email is .Some(em) {
+        out.push_str(",\"email\":")
+        out.push_str(q(em))
+        out.push_str(",\"email_verified\":true")
+    }
+    out.push_str("}")
+    oauth_json_response(200u16, out.finish())
+}
+
+/// Dispatch OAuth 2.1 / OIDC Provider HTTP endpoints (/.well-known/* and /oauth/*).
+pub fn handle_oauth_http_request(cfg: AuthApiConfig, mut req: http.Request) -> http.Response needs {
+    auth.oauth_server.OAuthStore,
+    auth.session.SessionStore,
+    auth.otp.AccountStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} {
+    let ocfg = match cfg.oauth_server.clone() {
+        .Some(c) => c
+        .None => return oauth_json_response(404u16, "{\"error\":\"oauth_server_not_configured\"}")
+    }
+    let method = http.method_name(req.method())
+    let path = std.text.from_utf8_lossy(req.path())
+    if path_has_traversal(path.clone()) {
+        return oauth_json_response(400u16, "{\"error\":\"invalid_request\"}")
+    }
+    if method == "GET" && path == "/.well-known/openid-configuration" {
+        return http.Response.text(200u16, auth.oauth_server.discovery_document(ocfg.issuer))
+            .with_content_type("application/json")
+            .with_header("Cache-Control", "public, max-age=300")
+    }
+    if method == "GET" && path == "/.well-known/jwks.json" {
+        return http.Response.text(200u16, auth.oauth_server.jwks_json(ocfg.key_ring))
+            .with_content_type("application/json")
+            .with_header("Cache-Control", "public, max-age=300")
+    }
+    if method == "GET" && path == "/oauth/authorize" {
+        return handle_oauth_authorize_get(req, cfg, ocfg)
+    }
+    if method == "POST" && path == "/oauth/authorize" {
+        return handle_oauth_authorize_post(req, cfg, ocfg)
+    }
+    if method == "POST" && path == "/oauth/token" {
+        return handle_oauth_token(req, ocfg)
+    }
+    if method == "POST" && path == "/oauth/device/authorize" {
+        return handle_oauth_device_authorize(req, ocfg)
+    }
+    if method == "POST" && path == "/oauth/device/verify" {
+        return handle_oauth_device_verify(req, cfg)
+    }
+    if method == "POST" && path == "/oauth/revoke" {
+        return handle_oauth_revoke(req)
+    }
+    if method == "POST" && path == "/oauth/introspect" {
+        return handle_oauth_introspect(req)
+    }
+    if method == "GET" && path == "/oauth/userinfo" {
+        return handle_oauth_userinfo(req)
+    }
+    oauth_json_response(404u16, "{\"error\":\"not_found\"}")
+}
+
+/// Native http.App layer wrapping BOTH verx-auth (/auth/*) AND OAuth 2.1 / OIDC IdP (/.well-known/*, /oauth/*).
+pub layer AuthWithOAuthApp(cfg: AuthApiConfig): http.App needs {
+    auth.core.Entropy,
+    auth.core.WallClock,
+    auth.core.NonceStore,
+    auth.session.SessionStore,
+    auth.otp.OtpStore,
+    auth.otp.AccountStore,
+    auth.otp.MailSender,
+    auth.totp.TotpStore,
+    auth.passkey.PasskeyStore,
+    auth.passkey.SignatureVerifier,
+    auth.oidc.JwsVerifier,
+    auth.oidc.JwksCache,
+    auth.oauth_server.OAuthStore,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_all_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        if is_oauth_path(path) {
+            return handle_oauth_http_request(cfg.clone(), mut req)
+        }
+        handle_http_request(cfg.clone(), mut req)
+    }
+}
