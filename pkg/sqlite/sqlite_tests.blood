@@ -371,3 +371,107 @@ test "sqlite_oauth_provider_persists_across_disk_reopen_and_enforces_family_revo
         let _ = try std.sys.Fs.remove(db_path)
     }
 }
+
+test "sqlite_oauth_prune_expired_persists_across_reopen" {
+    provide { std.sys.Host } {
+    let db_path = "/tmp/verx-auth-oauth-gc-test.db"
+    let _ = try std.sys.Fs.remove(db_path)
+
+    let seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("sqlite-gc-test-seed").view_of())
+    let sk = auth.oauth_server.IdpSigningKey.from_seed("kid-gc", seed) catch { _ => { assert(false); return } }
+    let cfg = auth.oauth_server.OAuthServerConfig {
+        issuer: "https://auth.studio.dev",
+        key_ring: auth.oauth_server.IdpKeyRing.new(sk),
+    }
+
+    let cid = ""
+    let expired_at = ""
+    let active_rt = ""
+    let expired_user_code = ""
+    let active_user_code = ""
+
+    provide {
+        auth.core.Entropy.Deterministic(8801u64),
+        auth.core.TestClock.Memory(1_700_000_000),
+    } {
+        let r1: Result<(), bsqlite.Error> = try {
+            provide {
+                auth.core.WallClock.FromTestClock,
+                SqliteDb.Open(db_path),
+            } {
+                provide { OAuthStoreSqlite } {
+                    let cli = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                        org_id: "org_gc",
+                        name: "SQLite GC CLI",
+                        kind: .Public,
+                        redirect_uris: ["http://127.0.0.1/cb"],
+                        allow_loopback_redirect: true,
+                        allowed_grants: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
+                        allowed_scopes: ["openid", "email", "offline_access"],
+                        first_party: true,
+                    }) catch { _ => { assert(false); return } }
+                    cid = cli.client.client_id.clone()
+
+                    let verifier = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+                    let challenge = auth.core.code_challenge_s256(verifier.clone()) catch { _ => { assert(false); return } }
+                    let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                        client_id: cid.clone(),
+                        redirect_uri: "http://127.0.0.1:49001/cb",
+                        response_type: "code",
+                        scope: "openid email offline_access",
+                        code_challenge: challenge,
+                        code_challenge_method: "S256",
+                    }, "usr_gc", cfg.clone()) catch { _ => { assert(false); return } }
+                    let vreq = match dec { .Approved(r) => r, .NeedsConsent(r) => r }
+                    let g = auth.oauth_server.approve_authorization(vreq, "usr_gc", "gc@studio.dev", 1_700_000_000, false, cfg.clone()) catch { _ => { assert(false); return } }
+
+                    let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                        client_id: cid.clone(),
+                        code: g.code,
+                        redirect_uri: "http://127.0.0.1:49001/cb",
+                        code_verifier: verifier,
+                    }, cfg.clone()) catch { _ => { assert(false); return } }
+                    expired_at = tok.access_token
+                    active_rt = tok.refresh_token ?? ""
+
+                    let dev1 = auth.oauth_server.start_device_authorization(cid.clone(), "openid", "https://auth.studio.dev/device", cfg.clone()) catch { _ => { assert(false); return } }
+                    expired_user_code = dev1.user_code
+
+                    auth.core.TestClock.advance(1000)
+
+                    let dev2 = auth.oauth_server.start_device_authorization(cid.clone(), "openid", "https://auth.studio.dev/device", cfg.clone()) catch { _ => { assert(false); return } }
+                    active_user_code = dev2.user_code
+
+                    let deleted = auth.oauth_server.prune_expired_records() catch { _ => { assert(false); return } }
+                    assert(deleted == 3u64)
+                }
+            }
+        }
+        assert(r1.is_ok())
+
+        let r2: Result<(), bsqlite.Error> = try {
+            provide {
+                auth.core.WallClock.FromTestClock,
+                SqliteDb.Open(db_path),
+            } {
+                provide { OAuthStoreSqlite } {
+                    let i_exp = auth.oauth_server.introspect_token(expired_at.clone()) catch { _ => { assert(false); return } }
+                    assert(!i_exp.active)
+                    let i_act = auth.oauth_server.introspect_token(active_rt.clone()) catch { _ => { assert(false); return } }
+                    assert(i_act.active)
+
+                    let deleted2 = auth.oauth_server.prune_expired_records() catch { _ => { assert(false); return } }
+                    assert(deleted2 == 0u64)
+
+                    auth.oauth_server.approve_device_code(active_user_code.clone(), "usr_gc", "gc@studio.dev", 1_700_001_000) catch { _ => { assert(false); return } }
+                    let gone: Result<(), auth.oauth_server.OAuthError> = try auth.oauth_server.approve_device_code(expired_user_code.clone(), "usr_gc", "gc@studio.dev", 1_700_001_000)
+                    assert(gone == .Err(.InvalidGrant { detail: "unknown_user_code" }))
+                }
+            }
+        }
+        assert(r2.is_ok())
+
+        let _ = try std.sys.Fs.remove(db_path)
+    }
+}
+}

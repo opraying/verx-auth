@@ -541,6 +541,87 @@ pub fn handle_oauth_http_request(cfg: AuthApiConfig, mut req: http.Request) -> h
     oauth_json_response(404u16, "{\"error\":\"not_found\"}")
 }
 
+/// Verified OAuth 2.1 Bearer access token principal (RFC 6750).
+@derive(Eq, Show)
+pub struct OAuthBearerAuth {
+    pub user_id: str
+    pub email: str
+    pub client_id: str
+    pub scopes: Vec<str>
+    pub expires_at: i64
+}
+
+priv fn bearer_error_response(status: u16, err: str, scope: Option<str>) -> http.Response {
+    let www = match scope {
+        .Some(sc) => "Bearer error=\"${err}\", scope=\"${sc}\""
+        .None => "Bearer error=\"${err}\""
+    }
+    oauth_json_response(status, "{\"error\":${q(err)}}")
+        .with_header("WWW-Authenticate", www)
+}
+
+/// RFC 6750 Bearer Token Authentication middleware for protected resource endpoints.
+///
+/// Extracts `Authorization: Bearer vxat_...`, validates via `auth.oauth_server.introspect_token`,
+/// rejects refresh tokens / non-`vxat_` tokens / revoked or expired tokens with `401` +
+/// `WWW-Authenticate: Bearer error="invalid_token"`, and enforces optional `required_scope`
+/// with `403` + `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`.
+pub fn authenticate_oauth_bearer(
+    req: http.Request,
+    required_scope: Option<str>,
+) -> Result<OAuthBearerAuth, http.Response> needs {
+    auth.oauth_server.OAuthStore,
+    auth.otp.AccountStore,
+    auth.core.WallClock,
+} {
+    let tok = match extract_bearer_token(req) {
+        .Some(t) => t
+        .None => return .Err(bearer_error_response(401u16, "invalid_token", .None))
+    }
+    if !tok.starts_with("vxat_") {
+        return .Err(bearer_error_response(401u16, "invalid_token", .None))
+    }
+    let info = auth.oauth_server.introspect_token(tok) catch {
+        _ => return .Err(bearer_error_response(401u16, "invalid_token", .None))
+    }
+    if !info.active || info.token_type != .Some("Bearer") {
+        return .Err(bearer_error_response(401u16, "invalid_token", .None))
+    }
+    let user_id = info.sub ?? ""
+    let client_id = info.client_id ?? ""
+    let expires_at = info.exp ?? 0
+    if user_id.is_empty() || client_id.is_empty() {
+        return .Err(bearer_error_response(401u16, "invalid_token", .None))
+    }
+    let scopes = auth.oauth_server.parse_scopes(info.scope ?? "")
+    if required_scope is .Some(req_s) {
+        if !req_s.is_empty() {
+            let has = false
+            for s in scopes {
+                if s == req_s {
+                    has = true
+                    break
+                }
+            }
+            if !has {
+                return .Err(bearer_error_response(403u16, "insufficient_scope", .Some(req_s.clone())))
+            }
+        }
+    }
+    let acct_opt = auth.otp.AccountStore.get_by_id(user_id.clone()) catch { _ => .None }
+    let email = match acct_opt {
+        .Some(a) => a.email.clone()
+        .None => ""
+    }
+    .Ok(OAuthBearerAuth {
+        user_id,
+        email,
+        client_id,
+        scopes,
+        expires_at,
+    })
+}
+
 /// Native http.App layer wrapping BOTH verx-auth (/auth/*) AND OAuth 2.1 / OIDC IdP (/.well-known/*, /oauth/*).
 pub layer AuthWithOAuthApp(cfg: AuthApiConfig): http.App needs {
     auth.core.Entropy,

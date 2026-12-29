@@ -1206,4 +1206,23 @@ pub layer OAuthStoreSqlite: auth.oauth_server.OAuthStore needs { SqliteDb } {
         )
         if n < 0 { fail .ServerError { detail: "sqlite_oauth_revoke_family" } }
     }
+
+    fn prune_expired(now_s: i64) -> u64 fails { auth.oauth_server.OAuthError } {
+        let n1 = SqliteDb.exec_params(
+            "DELETE FROM oauth_auth_codes WHERE expires_at <= ?1",
+            [.Int(now_s)]
+        )
+        if n1 < 0 { fail .ServerError { detail: "sqlite_oauth_prune_auth_codes" } }
+        let n2 = SqliteDb.exec_params(
+            "DELETE FROM oauth_device_codes WHERE expires_at <= ?1",
+            [.Int(now_s)]
+        )
+        if n2 < 0 { fail .ServerError { detail: "sqlite_oauth_prune_device_codes" } }
+        let n3 = SqliteDb.exec_params(
+            "DELETE FROM oauth_tokens WHERE expires_at <= ?1",
+            [.Int(now_s)]
+        )
+        if n3 < 0 { fail .ServerError { detail: "sqlite_oauth_prune_tokens" } }
+        (n1 + n2 + n3).to_u64()
+    }
 }

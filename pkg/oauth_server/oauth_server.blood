@@ -430,6 +430,9 @@ pub shareable service OAuthStore {
     fn revoke_token(token_hash: str, now: i64) fails { OAuthError }
     /// Revoke ALL access and refresh tokens belonging to family_id.
     fn revoke_family(family_id: str, now: i64) fails { OAuthError }
+    /// Delete expired authorization codes, device codes, and tokens where expires_at <= now_s.
+    /// Returns total number of deleted records across all three collections.
+    fn prune_expired(now_s: i64) -> u64 fails { OAuthError }
 }
 
 // ============================================================================
@@ -684,6 +687,42 @@ pub layer OAuthStore.Memory: OAuthStore {
                 }
                 i = i + 1u64
             }
+        }
+    }
+
+    fn prune_expired(now_s: i64) -> u64 fails { OAuthError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let deleted: u64 = 0u64
+            let kept_codes: Vec<OAuthAuthCodeRecord> = Vec.new<OAuthAuthCodeRecord>()
+            for c in s.auth_codes {
+                if c.expires_at <= now_s {
+                    deleted = deleted + 1u64
+                } else {
+                    kept_codes.push(c.clone())
+                }
+            }
+            s.auth_codes = kept_codes
+
+            let kept_devices: Vec<OAuthDeviceCodeRecord> = Vec.new<OAuthDeviceCodeRecord>()
+            for d in s.device_codes {
+                if d.expires_at <= now_s {
+                    deleted = deleted + 1u64
+                } else {
+                    kept_devices.push(d.clone())
+                }
+            }
+            s.device_codes = kept_devices
+
+            let kept_tokens: Vec<OAuthTokenRecord> = Vec.new<OAuthTokenRecord>()
+            for t in s.tokens {
+                if t.expires_at <= now_s {
+                    deleted = deleted + 1u64
+                } else {
+                    kept_tokens.push(t.clone())
+                }
+            }
+            s.tokens = kept_tokens
+            deleted
         }
     }
 }
@@ -1275,8 +1314,16 @@ pub fn exchange_authorization_code(
         fail .InvalidGrant { detail: "code_expired" }
     }
     if !rec.code_challenge.is_empty() {
+        // RFC 7636 §4.1: code_verifier MUST be 43..=128 chars from [A-Za-z0-9\-._~] before hashing.
+        if !auth.core.is_valid_code_verifier(input.code_verifier.clone()) {
+            fail .InvalidGrant { detail: "invalid_code_verifier" }
+        }
         if !auth.core.verify_code_verifier_s256(input.code_verifier, rec.code_challenge) {
             fail .InvalidGrant { detail: "pkce_mismatch" }
+        }
+    } else if !input.code_verifier.is_empty() {
+        if !auth.core.is_valid_code_verifier(input.code_verifier.clone()) {
+            fail .InvalidGrant { detail: "invalid_code_verifier" }
         }
     }
 
@@ -1727,4 +1774,12 @@ pub fn userinfo(access_token: str) -> UserInfoResponse needs {
         email: if has_email { .Some(rec.email) } else { .None },
         email_verified: if has_email { .Some(true) } else { .None },
     }
+}
+
+/// Purge expired authorization codes, device codes, and tokens using WallClock.
+pub fn prune_expired_records() -> u64 needs {
+    OAuthStore,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    OAuthStore.prune_expired(auth.core.WallClock.now_s())?
 }
