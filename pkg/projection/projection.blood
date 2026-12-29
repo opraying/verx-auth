@@ -73,6 +73,15 @@ pub fn schema_ddl() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS auth_passkeys (credential_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, rp_id TEXT NOT NULL, alg INTEGER NOT NULL, public_key_b64 TEXT NOT NULL, sign_count INTEGER NOT NULL, backup_eligible INTEGER NOT NULL, backup_state INTEGER NOT NULL, created_at INTEGER NOT NULL)",
         "CREATE INDEX IF NOT EXISTS idx_auth_passkeys_user ON auth_passkeys(user_id)",
         "CREATE TABLE IF NOT EXISTS auth_totp (user_id TEXT PRIMARY KEY, secret_sealed TEXT NOT NULL, algorithm TEXT NOT NULL, digits INTEGER NOT NULL, step_s INTEGER NOT NULL, last_accepted_step INTEGER, recovery_salt TEXT NOT NULL, recovery_hashes_json TEXT NOT NULL, created_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, client_secret_hash TEXT NOT NULL, redirect_uris_text TEXT NOT NULL, allow_loopback INTEGER NOT NULL, allowed_grants_text TEXT NOT NULL, allowed_scopes_text TEXT NOT NULL, first_party INTEGER NOT NULL, disabled INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_oauth_clients_org ON oauth_clients(org_id)",
+        "CREATE TABLE IF NOT EXISTS oauth_consents (user_id TEXT NOT NULL, client_id TEXT NOT NULL, scopes_text TEXT NOT NULL, granted_at INTEGER NOT NULL, PRIMARY KEY (user_id, client_id), FOREIGN KEY (client_id) REFERENCES oauth_clients(client_id) ON DELETE CASCADE)",
+        "CREATE TABLE IF NOT EXISTS oauth_auth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL, email TEXT NOT NULL, redirect_uri TEXT NOT NULL, family_id TEXT NOT NULL, scopes_text TEXT NOT NULL, code_challenge TEXT NOT NULL, nonce TEXT NOT NULL, auth_time INTEGER NOT NULL, expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL, FOREIGN KEY (client_id) REFERENCES oauth_clients(client_id) ON DELETE CASCADE)",
+        "CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_family ON oauth_auth_codes(family_id)",
+        "CREATE TABLE IF NOT EXISTS oauth_device_codes (device_code_hash TEXT PRIMARY KEY, user_code TEXT NOT NULL UNIQUE, client_id TEXT NOT NULL, scopes_text TEXT NOT NULL, status TEXT NOT NULL, user_id TEXT NOT NULL, email TEXT NOT NULL, auth_time INTEGER NOT NULL, poll_interval INTEGER NOT NULL, last_poll_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, FOREIGN KEY (client_id) REFERENCES oauth_clients(client_id) ON DELETE CASCADE)",
+        "CREATE TABLE IF NOT EXISTS oauth_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, family_id TEXT NOT NULL, client_id TEXT NOT NULL, user_id TEXT NOT NULL, email TEXT NOT NULL, scopes_text TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, auth_time INTEGER NOT NULL, rotated_at INTEGER, revoked_at INTEGER, FOREIGN KEY (client_id) REFERENCES oauth_clients(client_id) ON DELETE CASCADE)",
+        "CREATE INDEX IF NOT EXISTS idx_oauth_tokens_family ON oauth_tokens(family_id)",
+        "CREATE INDEX IF NOT EXISTS idx_oauth_tokens_user ON oauth_tokens(user_id)",
     ]
 }
 

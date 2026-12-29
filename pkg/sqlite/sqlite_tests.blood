@@ -233,3 +233,141 @@ test "sqlite_auth_conflicts_and_memory_mode" {
         assert(r.is_ok())
     }
 }
+
+
+test "sqlite_oauth_provider_persists_across_disk_reopen_and_enforces_family_revocation" {
+    provide { std.sys.Host } {
+        let db_path = "/tmp/verx-auth-oauth-sqlite-test.db"
+        let _ = try std.sys.Fs.remove(db_path)
+
+        let seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("oauth-sqlite-test-seed").view_of())
+        let sk = auth.oauth_server.IdpSigningKey.from_seed("idp-k1", seed) catch { _ => { assert(false); return } }
+        let cfg = auth.oauth_server.OAuthServerConfig {
+            issuer: "https://id.example.com",
+            key_ring: auth.oauth_server.IdpKeyRing.new(sk),
+        }
+
+        let client_id = ""
+        let access_1 = ""
+        let refresh_1 = ""
+        let device_code = ""
+        let user_code = ""
+
+        // Phase 1: Register CLI client, run PKCE auth code flow + start device flow, close DB
+        let r1: Result<(), bsqlite.Error> = try {
+            provide {
+                SqliteDb.Open(db_path),
+                auth.core.Entropy.Deterministic(42u64),
+                auth.core.TestClock.Memory(1_700_000_000),
+            } {
+                provide {
+                    auth.core.WallClock.FromTestClock,
+                    OAuthStoreSqlite,
+                } {
+                    let reg = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                        org_id: "org_studio",
+                        name: "Verx CLI",
+                        kind: .Public,
+                        redirect_uris: ["http://127.0.0.1/callback"],
+                        allow_loopback_redirect: true,
+                        allowed_grants: [
+                            auth.oauth_server.GRANT_AUTH_CODE,
+                            auth.oauth_server.GRANT_REFRESH_TOKEN,
+                            auth.oauth_server.GRANT_DEVICE_CODE,
+                        ],
+                        allowed_scopes: ["openid", "email", "offline_access"],
+                        first_party: false,
+                    }) catch { _ => { assert(false); return } }
+                    client_id = reg.client.client_id.clone()
+
+                    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+                    let challenge = auth.core.code_challenge_s256(verifier) catch { _ => { assert(false); return } }
+                    let dec = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                        client_id: client_id.clone(),
+                        redirect_uri: "http://127.0.0.1:54321/callback",
+                        response_type: "code",
+                        scope: "openid email offline_access",
+                        state: "st_1",
+                        nonce: "n_1",
+                        code_challenge: challenge,
+                        code_challenge_method: "S256",
+                    }, "usr_1", cfg.clone()) catch { _ => { assert(false); return } }
+                    let validated = match dec {
+                        .NeedsConsent(v) => v
+                        .Approved(v) => { assert(false); v }
+                    }
+                    let grant = auth.oauth_server.approve_authorization(validated, "usr_1", "ray@studio.dev", 1_700_000_000, true, cfg.clone()) catch { _ => { assert(false); return } }
+                    let tok = auth.oauth_server.exchange_authorization_code(auth.oauth_server.TokenCodeExchangeInput {
+                        client_id: client_id.clone(),
+                        code: grant.code,
+                        redirect_uri: "http://127.0.0.1:54321/callback",
+                        code_verifier: verifier,
+                    }, cfg.clone()) catch { _ => { assert(false); return } }
+                    access_1 = tok.access_token
+                    refresh_1 = tok.refresh_token ?? ""
+                    assert(!refresh_1.is_empty())
+                    assert(tok.id_token is .Some(_))
+
+                    let dev = auth.oauth_server.start_device_authorization(client_id.clone(), "openid email", "https://id.example.com/device", cfg.clone()) catch { _ => { assert(false); return } }
+                    device_code = dev.device_code
+                    user_code = dev.user_code
+                }
+            }
+        }
+        assert(r1.is_ok())
+
+        // Phase 2: Reopen DB, verify consent remembered, rotate refresh token, approve & poll device flow, then trigger reuse attack!
+        let r2: Result<(), bsqlite.Error> = try {
+            provide {
+                SqliteDb.Open(db_path),
+                auth.core.Entropy.Deterministic(99u64),
+                auth.core.TestClock.Memory(1_700_000_020),
+            } {
+                provide {
+                    auth.core.WallClock.FromTestClock,
+                    OAuthStoreSqlite,
+                } {
+                    // Consent survived reopen -> Approved directly!
+                    let verifier2 = "aBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+                    let challenge2 = auth.core.code_challenge_s256(verifier2) catch { _ => { assert(false); return } }
+                    let dec2 = auth.oauth_server.start_authorization(auth.oauth_server.AuthorizeRequest {
+                        client_id: client_id.clone(),
+                        redirect_uri: "http://127.0.0.1:54322/callback",
+                        response_type: "code",
+                        scope: "openid email",
+                        code_challenge: challenge2,
+                        code_challenge_method: "S256",
+                    }, "usr_1", cfg.clone()) catch { _ => { assert(false); return } }
+                    assert(dec2 is .Approved(_))
+
+                    // Introspect access_1 survived reopen
+                    let intro1 = auth.oauth_server.introspect_token(access_1.clone()) catch { _ => { assert(false); return } }
+                    assert(intro1.active && intro1.sub == .Some("usr_1"))
+
+                    // Approve device code & poll after reopen
+                    auth.oauth_server.approve_device_code(user_code.clone(), "usr_1", "ray@studio.dev", 1_700_000_020) catch { _ => { assert(false); return } }
+                    let dev_tok = auth.oauth_server.poll_device_token(client_id.clone(), .None, device_code.clone(), cfg.clone()) catch { _ => { assert(false); return } }
+                    assert(!dev_tok.access_token.is_empty())
+
+                    // Rotate refresh_1 -> refresh_2, access_2
+                    let rot = auth.oauth_server.refresh_access_token(client_id.clone(), .None, refresh_1.clone(), .None, cfg.clone()) catch { _ => { assert(false); return } }
+                    let access_2 = rot.access_token
+                    let refresh_2 = rot.refresh_token ?? ""
+                    assert(!refresh_2.is_empty() && refresh_2 != refresh_1)
+
+                    // Replay refresh_1 -> MUST fail AND revoke ENTIRE family (including access_1, access_2, refresh_2)!
+                    let replay: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> = try auth.oauth_server.refresh_access_token(client_id.clone(), .None, refresh_1.clone(), .None, cfg.clone())
+                    assert(replay.is_err())
+
+                    let i_a1 = auth.oauth_server.introspect_token(access_1.clone()) catch { _ => { assert(false); return } }
+                    let i_a2 = auth.oauth_server.introspect_token(access_2.clone()) catch { _ => { assert(false); return } }
+                    let i_r2 = auth.oauth_server.introspect_token(refresh_2.clone()) catch { _ => { assert(false); return } }
+                    assert(!i_a1.active && !i_a2.active && !i_r2.active)
+                }
+            }
+        }
+        assert(r2.is_ok())
+
+        let _ = try std.sys.Fs.remove(db_path)
+    }
+}

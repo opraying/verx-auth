@@ -1,0 +1,9 @@
+/// auth.oauth_server — Production OAuth 2.1 Authorization Server + OIDC IdP + RFC 8628 Device Flow (caps: []).
+Package {
+    name: "auth.oauth_server"
+    version: "0.4.0"
+    caps: []
+    deps: [
+        Dep { name: "auth.core" }
+    ]
+}
