@@ -1,0 +1,121 @@
+namespace auth.sqlite
+
+priv fn rotation_cfg() -> auth.oauth_server.OAuthServerConfig fails { auth.oauth_server.OAuthError } {
+    let seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("rotation-regression-seed").view_of())
+    let sk = auth.oauth_server.IdpSigningKey.from_seed("rotation-k1", seed)?
+    auth.oauth_server.OAuthServerConfig {
+        issuer: "https://id.example.com",
+        key_ring: auth.oauth_server.IdpKeyRing.new(sk),
+    }
+}
+
+priv fn rotation_issue(user: str, cfg: auth.oauth_server.OAuthServerConfig) -> auth.oauth_server.TokenResponse needs {
+    auth.oauth_server.OAuthStore, auth.core.Entropy, auth.core.WallClock,
+} fails { auth.oauth_server.OAuthError } {
+    let dev = auth.oauth_server.start_configured_device_authorization("verx-cli", "openid email offline_access", cfg.clone())?
+    auth.oauth_server.approve_device_code(dev.user_code, user, "${user}@example.com", auth.core.WallClock.now_s())?
+    auth.oauth_server.poll_device_token("verx-cli", .None, dev.device_code, cfg)?
+}
+
+priv fn rotation_record(token: str) -> auth.oauth_server.OAuthTokenRecord needs {
+    auth.oauth_server.OAuthStore,
+} fails { auth.oauth_server.OAuthError } {
+    auth.oauth_server.OAuthStore.get_token(auth.oauth_server.sha256_hex(token))? ?? fail .InvalidGrant { detail: "missing_test_token" }
+}
+
+priv fn run_rotation_regression() needs {
+    auth.oauth_server.OAuthStore, auth.core.Entropy, auth.core.WallClock, auth.core.TestClock, SqliteDb,
+} fails { auth.oauth_server.OAuthError } {
+    let cfg = rotation_cfg()?
+    let _ = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+        client_id: .Some("verx-cli"),
+        name: "Verx CLI",
+        kind: .Public,
+        redirect_uris: [],
+        allowed_grants: [auth.oauth_server.GRANT_DEVICE_CODE, auth.oauth_server.GRANT_REFRESH_TOKEN],
+        allowed_scopes: ["openid", "email", "offline_access"],
+    })?
+    let t1 = rotation_issue("usr_1", cfg.clone())?
+    let other = rotation_issue("usr_1", cfg.clone())?
+    let rt1 = t1.refresh_token ?? ""
+    assert(rt1.starts_with("vxrt_"))
+
+    auth.core.TestClock.advance(10)
+    let t2 = auth.oauth_server.refresh_access_token("verx-cli", .None, rt1.clone(), .None, cfg.clone())?
+    let rt2 = t2.refresh_token ?? ""
+    assert(rt2.starts_with("vxrt_") && rt2 != rt1 && t2.access_token != t1.access_token)
+    assert(rotation_record(rt1.clone())?.rotated_at is .Some(_))
+    assert(!auth.oauth_server.introspect_token(rt1.clone())?.active)
+    assert(auth.oauth_server.introspect_token(rt2.clone())?.active)
+
+    // Down-scoping still rotates the refresh token.
+    auth.core.TestClock.advance(10)
+    let t3 = auth.oauth_server.refresh_access_token("verx-cli", .None, rt2.clone(), .Some("email"), cfg.clone())?
+    let rt3 = t3.refresh_token ?? ""
+    assert(t3.scope == "email")
+    assert(rt3.starts_with("vxrt_") && rt3 != rt2 && rt3 != rt1)
+    assert(rotation_record(rt2.clone())?.rotated_at is .Some(_))
+    assert(!auth.oauth_server.introspect_token(rt2.clone())?.active)
+
+    let reused: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> =
+        try auth.oauth_server.refresh_access_token("verx-cli", .None, rt2.clone(), .Some("invalid_scope"), cfg.clone())
+    assert(reused == .Err(.InvalidGrant { detail: "refresh_token_reused" }))
+    match reused {
+        .Err(e) => {
+            assert(auth.oauth_server.OAuthError.http_status(e.clone()) == 400u16)
+            assert(auth.oauth_server.OAuthError.error_code(e) == "invalid_grant")
+        }
+        .Ok(_) => assert(false)
+    }
+    let family: [str; 6] = [t1.access_token, rt1, t2.access_token, rt2, t3.access_token, rt3.clone()]
+    for token in family {
+        assert(rotation_record(token.clone())?.revoked_at is .Some(_))
+        assert(!auth.oauth_server.introspect_token(token.clone())?.active)
+    }
+    let after: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> =
+        try auth.oauth_server.refresh_access_token("verx-cli", .None, rt3, .None, cfg.clone())
+    assert(after.is_err())
+
+    // A separate grant for the same user and client remains usable.
+    assert(auth.oauth_server.introspect_token(other.access_token)?.active)
+    let other_rt = other.refresh_token ?? ""
+    assert(auth.oauth_server.introspect_token(other_rt.clone())?.active)
+
+    // Reuse must still revoke the family after the old refresh token's own expiry.
+    let g1 = rotation_issue("usr_gc", cfg.clone())?
+    let grt1 = g1.refresh_token ?? ""
+    auth.core.TestClock.advance(100)
+    let g2 = auth.oauth_server.refresh_access_token("verx-cli", .None, grt1.clone(), .None, cfg.clone())?
+    let grt2 = g2.refresh_token ?? ""
+    auth.core.TestClock.advance(cfg.refresh_token_ttl_s - 50)
+    let _ = prune_all_expired(auth.core.WallClock.now_s(), 0, 0) catch { _ => fail .ServerError { detail: "unified_gc_failed" } }
+    let _ = auth.oauth_server.prune_expired_records()?
+    assert(rotation_record(grt1.clone())?.rotated_at is .Some(_))
+    // The earlier access token has expired, but the replacement refresh token is still live.
+    assert(!auth.oauth_server.introspect_token(g2.access_token.clone())?.active)
+    assert(auth.oauth_server.introspect_token(grt2.clone())?.active)
+    let late: Result<auth.oauth_server.TokenResponse, auth.oauth_server.OAuthError> =
+        try auth.oauth_server.refresh_access_token("verx-cli", .None, grt1.clone(), .None, cfg.clone())
+    assert(late == .Err(.InvalidGrant { detail: "refresh_token_reused" }))
+    assert(rotation_record(grt2.clone())?.revoked_at is .Some(_))
+    assert(!auth.oauth_server.introspect_token(g2.access_token)?.active)
+    assert(!auth.oauth_server.introspect_token(grt2)?.active)
+
+    // Once no token in the family is active, expired tombstones can be collected.
+    let _ = auth.oauth_server.prune_expired_records()?
+    assert(auth.oauth_server.OAuthStore.get_token(auth.oauth_server.sha256_hex(grt1))? is .None)
+}
+
+test "sqlite_refresh_rotation_reuse_revokes_family_and_survives_gc" {
+    provide { std.sys.Host } {
+        let r: Result<(), bsqlite.Error> = try {
+            provide { SqliteDb.Memory, auth.core.Entropy.Deterministic(8101u64), auth.core.TestClock.Memory(1_700_000_000) } {
+                provide { auth.core.WallClock.FromTestClock, OAuthStoreSqlite } {
+                    let result: Result<(), auth.oauth_server.OAuthError> = try run_rotation_regression()
+                    assert(result.is_ok())
+                }
+            }
+        }
+        assert(r.is_ok())
+    }
+}

@@ -114,6 +114,7 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/auth/otp/verify", 11u32)?
     // Sessions
     b.add(.Get, "/auth/session", 20u32)?
+    b.add(.Get, "/auth/me", 25u32)?
     b.add(.Get, "/auth/sessions", 21u32)?
     b.add(.Post, "/auth/sessions/{sessionId}/revoke", 22u32)?
     b.add(.Post, "/auth/logout", 23u32)?
@@ -643,7 +644,7 @@ pub fn handle_http_request(cfg: AuthApiConfig, mut req: http.Request) -> http.Re
         handle_otp_request(req, cfg) catch { e => error_response(e) }
     } else if method == "POST" && segs.len() == 3u64 && segs[1] == "otp" && segs[2] == "verify" {
         handle_otp_verify(req, cfg) catch { e => error_response(e) }
-    } else if method == "GET" && segs.len() == 2u64 && segs[1] == "session" {
+    } else if method == "GET" && segs.len() == 2u64 && (segs[1] == "session" || segs[1] == "me") {
         handle_get_session(req, cfg) catch { e => error_response(e) }
     } else if method == "GET" && segs.len() == 2u64 && segs[1] == "sessions" {
         handle_list_sessions(req, cfg) catch { e => error_response(e) }

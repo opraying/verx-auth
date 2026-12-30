@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Added configurable `device_verification_uri`, defaulting to `${issuer}/device`, which rejects the POST device verification API as a user-facing page.
+- Added configurable `scopes_supported` for OpenID Connect discovery.
+- Every successful refresh now rotates the refresh token. Reuse revokes the entire token family, and garbage collection retains rotated refresh tokens while any token in the family remains live.
+- Verified standalone login, CSRF protection, and logout with `oauth_server: .None`, without an OAuth store.
+- Added `GET /auth/me` as an alias of `GET /auth/session`.
+
 ## v0.4.0
 
 - Added the OAuth 2.1 authorization server with mandatory PKCE S256, refresh token rotation, token revocation, and introspection.

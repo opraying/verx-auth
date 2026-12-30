@@ -408,11 +408,9 @@ priv fn handle_oauth_device_authorize(
     let pairs = parse_oauth_body_pairs(req)
     let (client_id, _) = extract_client_credentials(req, pairs.clone())
     let scope = form_get(pairs, "scope")
-    let base = if ocfg.issuer.ends_with("/") { ocfg.issuer[0..(ocfg.issuer.len() - 1u64)].clone() } else { ocfg.issuer.clone() }
-    let dev = auth.oauth_server.start_device_authorization(
+    let dev = auth.oauth_server.start_configured_device_authorization(
         client_id,
         scope,
-        "${base}/oauth/device/verify",
         ocfg,
     ) catch { e => return oauth_error_response(e) }
     oauth_json_response(
@@ -559,7 +557,7 @@ pub fn handle_oauth_http_request(cfg: AuthApiConfig, mut req: http.Request) -> h
         return oauth_json_response(400u16, "{\"error\":\"invalid_request\"}")
     }
     if method == "GET" && path == "/.well-known/openid-configuration" {
-        return http.Response.text(200u16, auth.oauth_server.discovery_document(ocfg.issuer))
+        return http.Response.text(200u16, auth.oauth_server.discovery_document_for(ocfg))
             .with_content_type("application/json")
             .with_header("Cache-Control", "public, max-age=300")
     }
