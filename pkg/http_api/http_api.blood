@@ -41,6 +41,8 @@ pub struct AuthApiConfig {
     pub passkey_require_uv: bool = false
     pub oidc_providers: Vec<OidcProviderConfig> = Vec.new<OidcProviderConfig>()
     pub csrf_enabled: bool = true
+    /// Only trust `CF-Connecting-IP` / `X-Forwarded-For` for rate-limit bucketing when deployed behind a trusted proxy.
+    pub trust_proxy_headers: bool = false
     pub oauth_server: Option<auth.oauth_server.OAuthServerConfig> = .None
 }
 
@@ -266,6 +268,43 @@ priv fn extract_jwt_kid(jwt: str) -> Option<str> {
     cur.opt_str("kid") catch { _ => .None }
 }
 
+priv fn is_valid_ip_token(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.len() > 45u64 {
+        return false
+    }
+    let has_sep = s.contains(".") || s.contains(":")
+    if !has_sep {
+        return false
+    }
+    std.bytes.of_str(s).all({ c =>
+        (c >= '0' && c <= '9') ||
+        (c >= 'a' && c <= 'f') ||
+        (c >= 'A' && c <= 'F') ||
+        c == '.' || c == ':'
+    })
+}
+
+priv fn resolve_rate_limit_source(req: http.Request, trust_proxy_headers: bool) -> str {
+    if !trust_proxy_headers {
+        return "direct"
+    }
+    if req.header("cf-connecting-ip") is .Some(cf_ip) {
+        let trimmed = cf_ip.trim()
+        if is_valid_ip_token(trimmed.clone()) {
+            return trimmed
+        }
+    }
+    if req.header("x-forwarded-for") is .Some(xff) {
+        let comma = xff.find(",") catch { _ => xff.len() }
+        let first = xff[0..comma].trim()
+        if is_valid_ip_token(first.clone()) {
+            return first
+        }
+    }
+    "direct"
+}
+
 // --- Route handlers ---
 
 priv fn handle_otp_request(req: http.Request, cfg: AuthApiConfig) -> http.Response needs {
@@ -277,7 +316,7 @@ priv fn handle_otp_request(req: http.Request, cfg: AuthApiConfig) -> http.Respon
     let cur = parse_json_object(req.body_bytes())?
     let email = req_str(cur.clone(), "email")?
     let before_ticket = opt_str(cur.clone(), "before_ticket", "")?
-    let source = req.header("x-forwarded-for") ?? opt_str(cur, "source", "direct")?
+    let source = resolve_rate_limit_source(req.clone(), cfg.trust_proxy_headers)
     let ticket = auth.otp.ask(email, source, before_ticket, cfg.otp_rules, cfg.otp_key)?
     json_response(200u16, "{\"ok\":true,\"ticket_id\":${q(ticket.expose().to_owned())},\"ttl_s\":${cfg.otp_rules.ttl}}")
 }
