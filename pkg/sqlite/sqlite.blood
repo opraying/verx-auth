@@ -1306,7 +1306,7 @@ pub layer OAuthStoreSqlite: auth.oauth_server.OAuthStore needs { SqliteDb } {
         )
         if n2 < 0 { fail .ServerError { detail: "sqlite_oauth_prune_device_codes" } }
         let n3 = SqliteDb.exec_params(
-            "DELETE FROM oauth_tokens WHERE expires_at <= ?1",
+            "DELETE FROM oauth_tokens WHERE expires_at <= ?1 AND NOT (kind = 'refresh' AND rotated_at IS NOT NULL AND revoked_at IS NULL AND EXISTS (SELECT 1 FROM oauth_tokens live WHERE live.family_id = oauth_tokens.family_id AND live.expires_at > ?1 AND live.revoked_at IS NULL))",
             [.Int(now_s)]
         )
         if n3 < 0 { fail .ServerError { detail: "sqlite_oauth_prune_tokens" } }
@@ -1363,7 +1363,7 @@ pub fn prune_all_expired(
     if n_dev < 0 { fail .Unavailable { code: "sqlite_gc_oauth_device_codes" } }
 
     let n_tok = SqliteDb.exec_params(
-        "DELETE FROM oauth_tokens WHERE expires_at <= ?1",
+        "DELETE FROM oauth_tokens WHERE expires_at <= ?1 AND NOT (kind = 'refresh' AND rotated_at IS NOT NULL AND revoked_at IS NULL AND EXISTS (SELECT 1 FROM oauth_tokens live WHERE live.family_id = oauth_tokens.family_id AND live.expires_at > ?1 AND live.revoked_at IS NULL))",
         [.Int(now_s)]
     )
     if n_tok < 0 { fail .Unavailable { code: "sqlite_gc_oauth_tokens" } }

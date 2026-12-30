@@ -78,7 +78,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
             let _ = try std.sys.Stdio.write_out("[2] Browser CLI PKCE S256 + Ed25519 id_token verified: sub=${claims.sub} email=${claims.email ?? ""}\n")
 
             // 3. Flow B: Headless CLI RFC 8628 Device Flow + Refresh Rotation + Reuse Revocation
-            let dev = auth.oauth_server.start_device_authorization(cid.clone(), "openid email offline_access", "https://id.example.com/oauth/device/verify", cfg.clone()) catch { _ => return 9u8 }
+            let dev = auth.oauth_server.start_configured_device_authorization(cid.clone(), "openid email offline_access", cfg.clone()) catch { _ => return 9u8 }
             let _ = try std.sys.Stdio.write_out("[3] Headless CLI Device Flow started: user_code=${dev.user_code}\n")
 
             auth.oauth_server.approve_device_code(dev.user_code.clone(), "usr_ray", "ray@studio.dev", 1_735_000_000) catch { _ => return 10u8 }

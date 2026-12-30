@@ -1,0 +1,226 @@
+namespace auth.http_api
+
+test "standalone AuthApp with oauth_server None completes OTP login, CSRF checks, and logout" {
+    let cfg = AuthApiConfig { oauth_server: .None, ..test_cfg()? }
+    assert(cfg.oauth_server is .None)
+
+    let b = http.RouterBuilder.new()
+    register_routes(mut b)?
+    let router = b.compile()?
+    let combined = http.RouterBuilder.new()
+    register_all_routes(mut combined)?
+    let combined_router = combined.compile()?
+    // 12 OAuth routes are registered only by the combined application.
+    assert(combined_router.len() == router.len() + 12u64)
+
+    // Deliberately provide no OAuthStore.
+    provide { auth.core.Entropy.Deterministic(8201u64), auth.core.TestClock.Memory(1_766_980_000) } {
+        provide { auth.core.WallClock.FromTestClock, auth.otp.MailBox.Memory } {
+            provide {
+                auth.core.NonceStore.Memory,
+                auth.session.SessionStore.Memory,
+                auth.otp.OtpStore.Memory,
+                auth.otp.AccountStore.Memory,
+                auth.otp.MailSender.ToMailBox,
+                auth.totp.TotpStore.Memory,
+                auth.passkey.PasskeyStore.Memory,
+                auth.passkey.SignatureVerifier.Default,
+                auth.oidc.JwsVerifier.Default,
+                auth.oidc.JwksCache.Memory,
+            } {
+                provide { AuthApp(cfg.clone()) } {
+                    let req = post_wire("/auth/otp/request", "", "{\"email\":\"standalone@example.com\"}")?
+                    let requested = http.App.handle(mut req)
+                    assert(requested.status == 200u16)
+                    let ticket = json_field(std.text.from_utf8_lossy(requested.body.as_bytes()), "ticket_id")
+                    let code = auth.otp.MailBox.last_code("standalone@example.com") ?? ""
+                    assert(!ticket.is_empty() && code.len() == 6u64)
+
+                    let verify = post_wire("/auth/otp/verify", "", "{\"ticket_id\":\"${ticket}\",\"code\":\"${code}\",\"device\":\"Browser\"}")?
+                    let verified = http.App.handle(mut verify)
+                    assert(verified.status == 200u16)
+                    let set_cookie = verified.header("Set-Cookie") ?? ""
+                    assert(set_cookie.starts_with("__Host-session="))
+                    assert(set_cookie.contains("Secure") && set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Lax") && set_cookie.contains("Path=/"))
+                    let tok = extract_cookie_token(set_cookie, "__Host-session")
+                    assert(tok.len() == 43u64)
+                    let cookie = "Cookie: __Host-session=${tok}\r\n"
+
+                    let me = get_wire("/auth/me", cookie.clone())?
+                    let me_resp = http.App.handle(mut me)
+                    assert(me_resp.status == 200u16)
+                    assert(json_field(std.text.from_utf8_lossy(me_resp.body.as_bytes()), "email") == "standalone@example.com")
+
+                    let session = get_wire("/auth/session", cookie.clone())?
+                    assert(http.App.handle(mut session).status == 200u16)
+
+                    let cross = post_wire("/auth/logout", "${cookie}Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n", "{}")?
+                    let cross_resp = http.App.handle(mut cross)
+                    assert(cross_resp.status == 403u16)
+                    assert(json_field(std.text.from_utf8_lossy(cross_resp.body.as_bytes()), "error") == "cross_site_forbidden")
+
+                    let missing = post_wire("/auth/logout", cookie.clone(), "{}")?
+                    assert(http.App.handle(mut missing).status == 403u16)
+
+                    let alive = get_wire("/auth/me", cookie.clone())?
+                    assert(http.App.handle(mut alive).status == 200u16)
+
+                    let oauth_get: [str; 4] = ["/.well-known/openid-configuration", "/.well-known/jwks.json", "/oauth/userinfo", "/oauth/grants"]
+                    for path in oauth_get {
+                        let o = get_wire(path.clone(), cookie.clone())?
+                        assert(http.App.handle(mut o).status == 404u16)
+                    }
+                    let oauth_post: [str; 4] = ["/oauth/token", "/oauth/device/authorize", "/oauth/device/verify", "/oauth/revoke"]
+                    for path in oauth_post {
+                        let o = post_wire(path.clone(), "${cookie}Origin: https://app.example.com\r\n", "{}")?
+                        assert(http.App.handle(mut o).status == 404u16)
+                    }
+
+                    let logout = post_wire("/auth/logout", "${cookie}Origin: https://app.example.com\r\nSec-Fetch-Site: same-origin\r\n", "{}")?
+                    let logged_out = http.App.handle(mut logout)
+                    assert(logged_out.status == 200u16)
+                    let cleared = logged_out.header("Set-Cookie") ?? ""
+                    assert(cleared.starts_with("__Host-session=;") && cleared.contains("Max-Age=0"))
+
+                    let after = get_wire("/auth/me", cookie)?
+                    assert(http.App.handle(mut after).status == 401u16)
+
+                    let disabled = get_wire("/.well-known/openid-configuration", "")?
+                    let combined_cfg = cfg.clone()
+                    provide {
+                        auth.session.SessionStore.Memory,
+                        auth.otp.AccountStore.Memory,
+                        auth.oauth_server.OAuthStore.Memory,
+                    } {
+                        assert(handle_oauth_http_request(combined_cfg, mut disabled).status == 404u16)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "device authorization returns a user page and discovery advertises configured scopes" {
+    let seed: [u8; 32] = std.crypto.sha256(std.bytes.of_str("device-page-test-seed").view_of())
+    let sk = auth.oauth_server.IdpSigningKey.from_seed("device-k1", seed)?
+    let defaults = auth.oauth_server.OAuthServerConfig {
+        issuer: "https://id.example.com/",
+        key_ring: auth.oauth_server.IdpKeyRing.new(sk),
+    }
+    let custom = auth.oauth_server.OAuthServerConfig {
+        device_verification_uri: .Some("https://console.verx.app/device"),
+        scopes_supported: ["openid", " email ", "profile", "offline_access", "releases:write", "orgs:read", "releases:write", "", "two words", "bad\"scope"],
+        ..defaults.clone(),
+    }
+
+    provide { auth.core.Entropy.Deterministic(8202u64), auth.core.TestClock.Memory(1_700_000_000) } {
+        provide {
+            auth.core.WallClock.FromTestClock,
+            auth.session.SessionStore.Memory,
+            auth.otp.AccountStore.Memory,
+            auth.oauth_server.OAuthStore.Memory,
+        } {
+            let _ = auth.oauth_server.register_client(auth.oauth_server.RegisterClientInput {
+                client_id: .Some("verx-cli"),
+                name: "Verx CLI",
+                kind: .Public,
+                redirect_uris: [],
+                allowed_grants: [auth.oauth_server.GRANT_DEVICE_CODE, auth.oauth_server.GRANT_REFRESH_TOKEN],
+                allowed_scopes: ["releases:write", "orgs:read", "offline_access"],
+            })?
+            let _ = auth.otp.AccountStore.create_email_account("usr_device", "device@example.com", 1_700_000_000)?
+            let base = test_cfg()?
+            let sess = auth.session.start("usr_device", "Browser", "", base.session_rules.clone())?
+
+            let configs: [auth.oauth_server.OAuthServerConfig; 2] = [defaults.clone(), custom.clone()]
+            let pages: [str; 2] = ["https://id.example.com/device", "https://console.verx.app/device"]
+            let scope_lists: [str; 2] = [
+                "[\"openid\",\"email\",\"profile\",\"offline_access\"]",
+                "[\"openid\",\"email\",\"profile\",\"offline_access\",\"releases:write\",\"orgs:read\"]",
+            ]
+            let i: u64 = 0u64
+            while i < 2u64 {
+                let cfg = AuthApiConfig { oauth_server: .Some(configs[i].clone()), ..base.clone() }
+                let disc = get_wire("/.well-known/openid-configuration", "")?
+                let d = handle_oauth_http_request(cfg.clone(), mut disc)
+                assert(d.status == 200u16)
+                let db = std.text.from_utf8_lossy(d.body.as_bytes())
+                assert(db.contains("\"scopes_supported\":${scope_lists[i]}}"))
+                let _ = std.json.format_pretty(db)?
+
+                let start = post_wire("/oauth/device/authorize", "", "client_id=verx-cli&scope=releases%3Awrite+orgs%3Aread+offline_access")?
+                let started = handle_oauth_http_request(cfg.clone(), mut start)
+                assert(started.status == 200u16)
+                let body = std.text.from_utf8_lossy(started.body.as_bytes())
+                let user_code = json_field(body.clone(), "user_code")
+                let device_code = json_field(body.clone(), "device_code")
+                assert(json_field(body.clone(), "verification_uri") == pages[i])
+                assert(json_field(body, "verification_uri_complete") == "${pages[i]}?user_code=${user_code}")
+
+                let verify = post_wire(
+                    "/oauth/device/verify",
+                    "Cookie: __Host-session=${sess.expose().to_owned()}\r\nOrigin: https://app.example.com\r\n",
+                    "user_code=${user_code}&action=approve",
+                )?
+                assert(handle_oauth_http_request(cfg.clone(), mut verify).status == 200u16)
+
+                let poll = post_wire("/oauth/token", "", "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=verx-cli&device_code=${device_code}")?
+                let polled = handle_oauth_http_request(cfg.clone(), mut poll)
+                assert(polled.status == 200u16)
+                let rt = json_field(std.text.from_utf8_lossy(polled.body.as_bytes()), "refresh_token")
+                assert(rt.starts_with("vxrt_"))
+
+                let refresh1 = post_wire("/oauth/token", "", "grant_type=refresh_token&client_id=verx-cli&refresh_token=${rt}")?
+                let refreshed = handle_oauth_http_request(cfg.clone(), mut refresh1)
+                assert(refreshed.status == 200u16)
+                let rb = std.text.from_utf8_lossy(refreshed.body.as_bytes())
+                let rt2 = json_field(rb.clone(), "refresh_token")
+                let at2 = json_field(rb, "access_token")
+                assert(rt2.starts_with("vxrt_") && rt2 != rt)
+
+                let reuse = post_wire("/oauth/token", "", "grant_type=refresh_token&client_id=verx-cli&refresh_token=${rt}")?
+                let rejected = handle_oauth_http_request(cfg, mut reuse)
+                assert(rejected.status == 400u16)
+                assert(json_field(std.text.from_utf8_lossy(rejected.body.as_bytes()), "error") == "invalid_grant")
+                assert(!auth.oauth_server.introspect_token(rt2)?.active)
+                assert(!auth.oauth_server.introspect_token(at2)?.active)
+                i = i + 1u64
+            }
+
+            let invalid: [str; 8] = [
+                "https://id.example.com/oauth/device/verify",
+                "https://id.example.com/oauth/device/verify/?x=1",
+                "https://id.example.com/oauth/device/%76erify",
+                "",
+                "/device",
+                "javascript:alert(1)",
+                "http://console.verx.app/device",
+                "https://console.verx.app/device#fragment",
+            ]
+            let j: u64 = 0u64
+            while j < invalid.len() {
+                let uri = invalid[j].clone()
+                {
+                    let bad = auth.oauth_server.OAuthServerConfig { device_verification_uri: .Some(uri.clone()), ..defaults.clone() }
+                    let start = post_wire("/oauth/device/authorize", "", "client_id=verx-cli&scope=orgs%3Aread")?
+                    let cfg = AuthApiConfig { oauth_server: .Some(bad), ..base.clone() }
+                    assert(handle_oauth_http_request(cfg, mut start).status == 500u16)
+                }
+                j = j + 1u64
+            }
+
+            let legacy: Result<auth.oauth_server.DeviceAuthorizationResponse, auth.oauth_server.OAuthError> =
+                try auth.oauth_server.start_device_authorization("verx-cli", "orgs:read", "https://id.example.com/oauth/device/verify", defaults.clone())
+            assert(legacy == .Err(.ServerError { detail: "device_verification_uri_is_api" }))
+
+            let with_query = auth.oauth_server.OAuthServerConfig {
+                device_verification_uri: .Some("https://console.verx.app/device?lang=en"),
+                scopes_supported: [],
+                ..defaults.clone()
+            }
+            let qdev = auth.oauth_server.start_configured_device_authorization("verx-cli", "orgs:read", with_query.clone())?
+            assert(qdev.verification_uri_complete == "https://console.verx.app/device?lang=en&user_code=${qdev.user_code}")
+            assert(auth.oauth_server.discovery_document_for(with_query).contains("\"scopes_supported\":[]}"))
+        }
+    }
+}

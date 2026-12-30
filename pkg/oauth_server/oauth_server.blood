@@ -259,8 +259,94 @@ pub fn sign_id_token(
 // ============================================================================
 
 pub fn discovery_document(issuer: str) -> str {
+    render_discovery(issuer, ["openid", "email", "profile", "offline_access"])
+}
+
+/// Render discovery metadata using the scopes configured for this server.
+pub fn discovery_document_for(cfg: OAuthServerConfig) -> str {
+    let clean: Vec<str> = Vec.new<str>()
+    let seen = std.Set.new<str>()
+    for raw in cfg.scopes_supported {
+        let scope = raw.trim().clone()
+        // RFC 6749 §3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E )
+        if scope.is_empty() { continue }
+        let valid = true
+        for b in std.bytes.of_str(scope.clone()) {
+            if b < 0x21u8 || b > 0x7Eu8 || b == 0x22u8 || b == 0x5Cu8 {
+                valid = false
+                break
+            }
+        }
+        if valid && !seen.contains(scope.clone()) {
+            seen.insert(scope.clone())
+            clean.push(scope)
+        }
+    }
+    render_discovery(cfg.issuer, clean)
+}
+
+priv fn render_discovery(issuer: str, clean: Vec<str>) -> str {
     let base = if issuer.ends_with("/") { issuer[0..(issuer.len() - 1u64)].clone() } else { issuer.clone() }
-    "{\"issuer\":${q(base.clone())},\"authorization_endpoint\":${q("${base}/oauth/authorize")},\"token_endpoint\":${q("${base}/oauth/token")},\"device_authorization_endpoint\":${q("${base}/oauth/device/authorize")},\"userinfo_endpoint\":${q("${base}/oauth/userinfo")},\"revocation_endpoint\":${q("${base}/oauth/revoke")},\"introspection_endpoint\":${q("${base}/oauth/introspect")},\"jwks_uri\":${q("${base}/.well-known/jwks.json")},\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\"],\"subject_types_supported\":[\"public\"],\"id_token_signing_alg_values_supported\":[\"EdDSA\"],\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\",\"none\"],\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":[\"openid\",\"email\",\"profile\",\"offline_access\"]}"
+    "{\"issuer\":${q(base.clone())},\"authorization_endpoint\":${q("${base}/oauth/authorize")},\"token_endpoint\":${q("${base}/oauth/token")},\"device_authorization_endpoint\":${q("${base}/oauth/device/authorize")},\"userinfo_endpoint\":${q("${base}/oauth/userinfo")},\"revocation_endpoint\":${q("${base}/oauth/revoke")},\"introspection_endpoint\":${q("${base}/oauth/introspect")},\"jwks_uri\":${q("${base}/.well-known/jwks.json")},\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\"],\"subject_types_supported\":[\"public\"],\"id_token_signing_alg_values_supported\":[\"EdDSA\"],\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\",\"none\"],\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":${std.json.encode(clean)}}"
+}
+
+/// Return the configured human-facing device verification page.
+pub fn device_verification_page(cfg: OAuthServerConfig) -> str {
+    match cfg.device_verification_uri {
+        .Some(uri) => uri.clone()
+        .None => {
+            let base = if cfg.issuer.ends_with("/") { cfg.issuer[0..(cfg.issuer.len() - 1u64)].clone() } else { cfg.issuer.clone() }
+            "${base}/device"
+        }
+    }
+}
+
+priv fn validate_device_verification_page(uri: str) fails { OAuthError } {
+    let secure = uri.starts_with("https://")
+    if !secure && !uri.starts_with("http://") {
+        fail .ServerError { detail: "invalid_device_verification_uri" }
+    }
+    if uri.contains("#") || uri.contains("\\") {
+        fail .ServerError { detail: "invalid_device_verification_uri" }
+    }
+    for b in std.bytes.of_str(uri) {
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            fail .ServerError { detail: "invalid_device_verification_uri" }
+        }
+    }
+    let scheme = if secure { "https://" } else { "http://" }
+    let rest = uri[scheme.len()..uri.len()].clone()
+    let authority = rest.split("/")[0].split("?")[0].clone()
+    let origin = "${scheme}${authority}"
+    let _ = auth.core.Site.of(origin) catch { _ => fail .ServerError { detail: "invalid_device_verification_uri" } }
+
+    // The POST verification API must never be presented as the user's verification page.
+    let suffix = rest[authority.len()..rest.len()].clone()
+    let path_part = suffix.split("?")[0].clone()
+    let decoded = std.enc.percent_decode_bytes(std.bytes.of_str(path_part).view_of()) catch { _ =>
+        fail .ServerError { detail: "invalid_device_verification_uri" }
+    }
+    let path = std.text.ascii_lower_str(std.text.from_utf8_lossy(decoded.view_of()))
+    let segs: Vec<str> = Vec.new<str>()
+    for part in path.split("/") {
+        if part == ".." {
+            if !segs.is_empty() {
+                let previous_segs: Vec<str> = Vec.new<str>()
+                let j: u64 = 0u64
+                while j + 1u64 < segs.len() {
+                    previous_segs.push(segs[j].clone())
+                    j = j + 1u64
+                }
+                segs = previous_segs
+            }
+        } else if !part.is_empty() && part != "." {
+            segs.push(part.clone())
+        }
+    }
+    let n = segs.len()
+    if n >= 3u64 && segs[n - 3u64] == "oauth" && segs[n - 2u64] == "device" && segs[n - 1u64] == "verify" {
+        fail .ServerError { detail: "device_verification_uri_is_api" }
+    }
 }
 
 // ============================================================================
@@ -389,6 +475,10 @@ pub struct OAuthServerConfig {
     pub device_code_ttl_s: i64 = DEFAULT_DEVICE_CODE_TTL_S
     pub device_poll_interval_s: i64 = DEFAULT_DEVICE_POLL_INTERVAL_S
     pub require_pkce_confidential: bool = false
+    /// Human-facing device verification page. None defaults to ${issuer}/device.
+    pub device_verification_uri: Option<str> = .None
+    /// Scopes advertised by OpenID Connect discovery.
+    pub scopes_supported: Vec<str> = ["openid", "email", "profile", "offline_access"]
 }
 
 // ============================================================================
@@ -815,8 +905,15 @@ pub layer OAuthStore.Memory: OAuthStore {
             s.device_codes = kept_devices
 
             let kept_tokens: Vec<OAuthTokenRecord> = Vec.new<OAuthTokenRecord>()
+            let live_families = std.Set.new<str>()
             for t in s.tokens {
-                if t.expires_at <= now_s {
+                if t.expires_at > now_s && t.revoked_at is .None {
+                    live_families.insert(t.family_id.clone())
+                }
+            }
+            for t in s.tokens {
+                let retain = t.kind == .Refresh && t.rotated_at is .Some(_) && t.revoked_at is .None && live_families.contains(t.family_id.clone())
+                if t.expires_at <= now_s && !retain {
                     deleted = deleted + 1u64
                 } else {
                     kept_tokens.push(t.clone())
@@ -1308,6 +1405,24 @@ priv fn issue_token_bundle(
     auth.core.Entropy,
     auth.core.WallClock,
 } fails { OAuthError } {
+    issue_token_bundle_inner(client, user_id, email, family_id, scopes, nonce, auth_time, cfg, false)?
+}
+
+priv fn issue_token_bundle_inner(
+    client: OAuthClient,
+    user_id: str,
+    email: str,
+    family_id: str,
+    scopes: Vec<str>,
+    nonce: str,
+    auth_time: i64,
+    cfg: OAuthServerConfig,
+    force_refresh: bool,
+) -> TokenResponse needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
     let now = auth.core.WallClock.now_s()
 
     let raw_access = "vxat_${random_b64url(32u64)?}"
@@ -1326,7 +1441,7 @@ priv fn issue_token_bundle(
         revoked_at: .None,
     })?
 
-    let refresh_opt: Option<str> = if contains_str(client.allowed_grants.clone(), GRANT_REFRESH_TOKEN) && contains_str(scopes.clone(), "offline_access") {
+    let refresh_opt: Option<str> = if force_refresh || (contains_str(client.allowed_grants.clone(), GRANT_REFRESH_TOKEN) && contains_str(scopes.clone(), "offline_access")) {
         let raw_refresh = "vxrt_${random_b64url(32u64)?}"
         OAuthStore.put_token(OAuthTokenRecord {
             token_hash: sha256_hex(raw_refresh.clone()),
@@ -1504,22 +1619,45 @@ pub fn refresh_access_token(
         .None => rec.scopes.clone()
     }
 
-    let won = OAuthStore.mark_token_rotated(tok_hash, now)?
+    let won = OAuthStore.mark_token_rotated(tok_hash.clone(), now)?
     if !won {
         OAuthStore.revoke_family(rec.family_id, now)?
         fail .InvalidGrant { detail: "refresh_token_reused" }
     }
 
-    issue_token_bundle(
+    // Every successful refresh issues a replacement refresh token, even when the
+    // requested access-token scope omits offline_access.
+    let issued: Result<TokenResponse, OAuthError> = try issue_token_bundle_inner(
         client,
         rec.user_id.clone(),
         rec.email.clone(),
-        rec.family_id,
+        rec.family_id.clone(),
         effective_scopes,
         "",
         rec.auth_time,
         cfg,
-    )?
+        true,
+    )
+    let response = match issued {
+        .Ok(v) => v
+        .Err(e) => {
+            OAuthStore.revoke_family(rec.family_id, now)?
+            fail e
+        }
+    }
+
+    // A concurrent replay or grant revocation may have revoked the family while
+    // the replacement tokens were being stored. Never leave those tokens active.
+    let previous: Result<Option<OAuthTokenRecord>, OAuthError> = try OAuthStore.get_token(tok_hash)
+    let active = match previous {
+        .Ok(.Some(prev)) => prev.revoked_at is .None
+        _ => false
+    }
+    if !active {
+        OAuthStore.revoke_family(rec.family_id, now)?
+        fail .InvalidGrant { detail: "refresh_family_revoked" }
+    }
+    response
 }
 
 // ============================================================================
@@ -1589,6 +1727,19 @@ pub fn normalize_user_code(raw: str) -> str fails { OAuthError } {
     out.finish()
 }
 
+/// Start a device authorization using the verification page from the server configuration.
+pub fn start_configured_device_authorization(
+    client_id: str,
+    scope: str,
+    cfg: OAuthServerConfig,
+) -> DeviceAuthorizationResponse needs {
+    OAuthStore,
+    auth.core.Entropy,
+    auth.core.WallClock,
+} fails { OAuthError } {
+    start_device_authorization(client_id, scope, device_verification_page(cfg.clone()), cfg)?
+}
+
 pub fn start_device_authorization(
     client_id: str,
     scope: str,
@@ -1608,6 +1759,12 @@ pub fn start_device_authorization(
     if scopes.is_empty() || !scopes_subset(scopes.clone(), client.allowed_scopes.clone()) {
         fail .InvalidScope
     }
+    let page = if cfg.device_verification_uri is .Some(_) || verification_uri.is_empty() {
+        device_verification_page(cfg.clone())
+    } else {
+        verification_uri.clone()
+    }
+    validate_device_verification_page(page.clone())?
     let now = auth.core.WallClock.now_s()
     let raw_device_code = "vxdc_${random_b64url(32u64)?}"
     let user_code = generate_user_code()?
@@ -1629,8 +1786,16 @@ pub fn start_device_authorization(
     DeviceAuthorizationResponse {
         device_code: raw_device_code,
         user_code: user_code.clone(),
-        verification_uri: verification_uri.clone(),
-        verification_uri_complete: "${verification_uri}?user_code=${user_code}",
+        verification_uri: page.clone(),
+        verification_uri_complete: if page.contains("?") {
+            if page.ends_with("?") || page.ends_with("&") {
+                "${page}user_code=${user_code}"
+            } else {
+                "${page}&user_code=${user_code}"
+            }
+        } else {
+            "${page}?user_code=${user_code}"
+        },
         expires_in: cfg.device_code_ttl_s,
         interval: cfg.device_poll_interval_s,
     }
