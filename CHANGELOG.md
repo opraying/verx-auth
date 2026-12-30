@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
 
 - Added configurable `device_verification_uri`, defaulting to `${issuer}/device`, which rejects the POST device verification API as a user-facing page.
 - Added configurable `scopes_supported` for OpenID Connect discovery.
