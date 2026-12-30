@@ -2,7 +2,7 @@ namespace auth.projection
 
 test "schema_ddl covers all 6 auth tables and DML builders are parameterized" {
     let ddls = schema_ddl()
-    assert(ddls.len() == 18u64)
+    assert(ddls.len() == 23u64)
     let joined = ""
     for d in ddls {
         joined = "${joined}

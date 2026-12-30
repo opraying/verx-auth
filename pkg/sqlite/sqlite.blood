@@ -14,6 +14,7 @@ pub shareable service SqliteDb {
 pub fn full_schema_ddl() -> Vec<str> {
     let out = auth.projection.schema_ddl()
     out.push("CREATE TABLE IF NOT EXISTS auth_rate_limits (bucket TEXT PRIMARY KEY, times INTEGER NOT NULL, free_at INTEGER NOT NULL, asked_at INTEGER NOT NULL)")
+    out.push("CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_asked ON auth_rate_limits(asked_at)")
     out.push("CREATE TABLE IF NOT EXISTS auth_nonces (kind TEXT NOT NULL, token_hash TEXT NOT NULL, binding TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (kind, token_hash))")
     out.push("CREATE INDEX IF NOT EXISTS idx_auth_nonces_exp ON auth_nonces(expires_at)")
     out
@@ -36,6 +37,7 @@ priv fn open_mu(path: str) -> std.sync.Mutex<Option<bsqlite.Database>> needs { s
     }
     db.set_busy_timeout(std.time.millis(5_000))
     let _ = try db.exec("PRAGMA journal_mode = WAL")
+    let _ = try db.exec("PRAGMA synchronous = NORMAL")
     let _ = try db.exec("PRAGMA foreign_keys = ON")
     for ddl in full_schema_ddl() {
         let _ = db.exec(ddl.clone()) catch { e => { db.close(); fail e } }
