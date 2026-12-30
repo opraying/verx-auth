@@ -1,6 +1,6 @@
 # Upstream References & Attribution
 
-`verx-auth` contains **no `vendor/` folder**. All library packages are written cleanly in pure Blood `0.0.25` (`caps: []`), drawing security invariants, RFC test vectors, and attack regressions from the following public specifications and open-source references:
+`verx-auth` contains **no vendored third-party code**. All library packages are written cleanly in pure Blood `0.0.25` (`caps: []`), drawing security invariants, RFC test vectors, and attack regressions from the following public specifications and open-source references:
 
 | Reference | Source | What Was Referenced / Aligned |
 | --- | --- | --- |

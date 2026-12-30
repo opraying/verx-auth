@@ -5,7 +5,7 @@ Designed as the standalone identity layer alongside [`opraying/verx-sync`](https
 
 ## Architecture & Packages
 
-All core packages are strictly `caps: []` with zero FFI/unsafe and no `vendor/` folder; storage, keychains, mail delivery, JWS/ES256/RS256 verifiers, entropy, and wall clocks are injected via Blood `service` / `layer` / `provide` abstractions. `pkg/sqlite` uses Blood's built-in `bsqlite` (`source: .Blood`) for WAL plain-SQL persistence, and `pkg/http_api` uses Blood's built-in `http` (`source: .Blood`) to expose a drop-in `http.App` for `verx/server/serving`.
+All core packages are strictly `caps: []` with zero FFI/unsafe and no vendored third-party code; storage, keychains, mail delivery, JWS/ES256/RS256 verifiers, entropy, and wall clocks are injected via Blood `service` / `layer` / `provide` abstractions. `pkg/sqlite` uses Blood's built-in `bsqlite` (`source: .Blood`) for WAL plain-SQL persistence, and `pkg/http_api` uses Blood's built-in `http` (`source: .Blood`) to expose a drop-in `http.App` for `verx/server/serving`.
 
 | Path | Package / Namespace | Caps | Responsibilities |
 | --- | --- | --- | --- |
@@ -20,7 +20,20 @@ All core packages are strictly `caps: []` with zero FFI/unsafe and no `vendor/` 
 | `pkg/projection` | `auth.projection` | `[]` | Plain-SQL DDL (`schema_ddl()`) & parameterized DML builders (`SqlStmt`) for SQLite tables (`auth_accounts`, `auth_sessions`, `auth_otp_tickets`, `auth_identities`, `auth_passkeys`, `auth_totp`) + `SqlSink` |
 | `pkg/sqlite` | `auth.sqlite` | `bsqlite` | Built-in `bsqlite` WAL plain-SQL persistence layers for all 7 stores: `SessionStoreSqlite`, `AccountStoreSqlite`, `OtpStoreSqlite`, `TotpStoreSqlite`, `PasskeyStoreSqlite`, `NonceStoreSqlite`, and `OAuthStoreSqlite` (with `apply_schema()` for shared DB handles) |
 | `pkg/flow` | `auth.flow` | `[]` | Reusable Elm-style sign-in & account security state machine (`AuthFlowModel`, `AuthFlowMsg`, `dispatch`, `AuthStep`) for `verx` GUI apps, plus zero-mock `AuthTransport.InProcess` |
-| `pkg/http_api` | `auth.http_api` | `http` | Native Blood built-in `http` (`source: .Blood`) adapter exposing `AuthApp: http.App`, 18 auth routes + 10 OAuth 2.1 / OIDC / Device Flow routes (`/.well-known/openid-configuration`, `/.well-known/jwks.json`, `/oauth/authorize`, `/oauth/token`, `/oauth/device/authorize`, `/oauth/device/verify`, `/oauth/revoke`, `/oauth/introspect`, `/oauth/userinfo`), and reusable session middleware |
+| `pkg/http_api` | `auth.http_api` | `http` | Native Blood built-in `http` (`source: .Blood`) adapter exposing `AuthApp: http.App`, 18 auth routes + 12 OAuth 2.1 / OIDC / Device Flow / grants routes (`/.well-known/openid-configuration`, `/.well-known/jwks.json`, `/oauth/authorize`, `/oauth/token`, `/oauth/device/authorize`, `/oauth/device/verify`, `/oauth/revoke`, `/oauth/introspect`, `/oauth/userinfo`, `GET /oauth/grants`, `DELETE /oauth/grants/{clientId}`), and reusable session middleware |
+
+## v0.4.0: OAuth 2.1 / OIDC Identity Provider
+
+See [CHANGELOG.md](CHANGELOG.md) for the release summary.
+
+- **OAuth 2.1 Authorization Server**: `auth.oauth_server` supports public and confidential clients, Authorization Code with mandatory PKCE S256 at `/oauth/authorize` and `POST /oauth/token`, refresh token rotation with full-family revocation on replay, RFC 7009 revocation, and RFC 7662 introspection.
+- **OIDC Discovery / JWKS**: `GET /.well-known/openid-configuration` publishes provider metadata; `GET /.well-known/jwks.json` publishes the public keys for verifying Ed25519 ID tokens. `GET /oauth/userinfo` returns OpenID Connect user information.
+- **RFC 8628 Device Flow**: a CLI starts the flow with `POST /oauth/device/authorize`; the user approves or denies it through `POST /oauth/device/verify`; the CLI polls `POST /oauth/token` with grant type `urn:ietf:params:oauth:grant-type:device_code`.
+- **User grants**: both endpoints require an authenticated session and operate only on that user's grants.
+  - `GET /oauth/grants` returns the user's grants with `client_id`, `client_name`, `scopes`, `granted_at`, and `active_tokens`.
+  - `DELETE /oauth/grants/{clientId}` atomically removes the user's consent for that client and revokes all of the user's active access and refresh tokens for it. The response contains `ok`, `client_id`, and `revoked_tokens`.
+- **SQLite persistence**: `auth.sqlite.OAuthStoreSqlite` implements `auth.oauth_server.OAuthStore` on built-in `bsqlite`, storing clients (`oauth_clients`), consents (`oauth_consents`), authorization codes (`oauth_auth_codes`), device codes (`oauth_device_codes`), and tokens (`oauth_tokens`). `auth.sqlite.apply_schema()` initializes the shared schema.
+- **Garbage collection**: `auth.sqlite.prune_all_expired(now_s, session_idle_before, session_longest_before)` deletes expired rows from six tables: `auth_sessions`, `auth_otp_tickets`, `auth_nonces`, `oauth_auth_codes`, `oauth_device_codes`, and `oauth_tokens`. Sessions are removed when `last_seen <= session_idle_before` or `created_at <= session_longest_before`; the other tables use `expires_at <= now_s`. All timestamps are Unix seconds. The returned `auth.sqlite.PruneReport` contains per-table counts and `total`. Each table is pruned separately; the call is not a single transaction.
 
 ## Quick Verification
 
